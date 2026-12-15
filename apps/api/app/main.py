@@ -182,6 +182,14 @@ def execution_result(execution_id: str):
         raise HTTPException(status_code=404, detail="任务不存在") from error
 
 
+@app.get("/api/executions/{execution_id}/lineage")
+def execution_lineage(execution_id: str):
+    try:
+        return {"items": execution_store.lineage(execution_id)}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+
+
 @app.get("/api/task-context/options")
 def task_context_options():
     sources = [

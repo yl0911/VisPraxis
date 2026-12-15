@@ -425,5 +425,45 @@ class ExecutionStore:
             return self._write_result(execution_id)
         return None
 
+    def lineage(self, execution_id: str, limit: int = 20) -> list[dict[str, object]]:
+        root_id = execution_id
+        current_id: str | None = execution_id
+        visited: set[str] = set()
+        while current_id and current_id not in visited:
+            visited.add(current_id)
+            record = self.get(current_id)
+            root_id = current_id
+            parent = record.get("parent_execution_id")
+            current_id = str(parent) if parent else None
+        with self._connect() as connection:
+            rows = connection.execute(
+                """WITH RECURSIVE family AS (
+                    SELECT * FROM executions WHERE id = ?
+                    UNION ALL
+                    SELECT executions.* FROM executions JOIN family
+                    ON executions.parent_execution_id = family.id
+                ) SELECT * FROM family ORDER BY created_at ASC LIMIT ?""",
+                (root_id, limit),
+            ).fetchall()
+        chain: list[dict[str, object]] = []
+        for row in rows:
+            record = self._record(row)
+            result = self.result(str(record["id"]))
+            resources = record.get("context", {}).get("resources", []) if isinstance(record.get("context"), dict) else []
+            chain.append({
+                "id": record["id"],
+                "title": record["title"],
+                "status": record["status"],
+                "created_at": record["created_at"],
+                "finished_at": record.get("finished_at"),
+                "executor_id": record["executor_id"],
+                "permission_mode": record.get("permission_mode"),
+                "resource_count": len(resources) if isinstance(resources, list) else 0,
+                "exit_code": result.get("exit_code") if result else None,
+                "changed_count": len(result.get("changed_by_execution") or result.get("newly_changed_files") or []) if result else 0,
+                "is_current": record["id"] == execution_id,
+            })
+        return chain
+
 
 execution_store = ExecutionStore()

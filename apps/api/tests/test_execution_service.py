@@ -36,6 +36,13 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
     assert duplicated["prompt"] == created["prompt"]
     assert duplicated["parent_execution_id"] == created["id"]
     assert duplicated["id"] != created["id"]
+    lineage = store.lineage(duplicated["id"])
+    assert [item["id"] for item in lineage] == [created["id"], duplicated["id"]]
+    assert lineage[0]["is_current"] is False
+    assert lineage[1]["is_current"] is True
+    root_lineage = store.lineage(created["id"])
+    assert [item["id"] for item in root_lineage] == [created["id"], duplicated["id"]]
+    assert root_lineage[0]["is_current"] is True
 
 
 def test_projects_bind_and_filter_executions(tmp_path):

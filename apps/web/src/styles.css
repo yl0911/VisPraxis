@@ -508,6 +508,15 @@ p {
 .workspace-context > .project-context-card { background: #edf5f0; border-color: #cedfd4; }
 .workspace-context > .project-context-card > strong { margin-top: 4px; font-size: 14px; }
 .project-context-card code { margin-top: 5px; color: #78847c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 7px; }
+.execution-lineage > div { margin-top: 5px; display: grid; gap: 5px; }
+.execution-lineage > div > button { min-width: 0; padding: 7px 8px; border: 1px solid #e4e9e6; border-radius: 5px; background: #f8faf8; color: #667168; display: grid; grid-template-columns: 7px 24px minmax(0, 1fr); align-items: center; gap: 5px; text-align: left; }
+.execution-lineage > div > button.current { border-color: #9fc2ac; background: #edf6f0; color: #2f6f4d; }
+.execution-lineage button i { width: 7px; height: 7px; border-radius: 50%; background: #bfc7c1; }
+.execution-lineage button i.completed { background: #42a06b; }
+.execution-lineage button i.failed { background: #c96767; }
+.execution-lineage button i.draft { background: #d0a24d; }
+.execution-lineage button b { font-size: 8px; }
+.execution-lineage button small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 7px; }
 .parallel-slots > div { padding: 8px; border-radius: 5px; background: #f5f7f5; display: grid; grid-template-columns: 7px 1fr; gap: 3px 7px; align-items: center; }
 .parallel-slots > div i { width: 7px; height: 7px; border-radius: 50%; background: #bfc7c1; grid-row: span 2; }
 .parallel-slots > div i.ready { background: #40aa70; }
