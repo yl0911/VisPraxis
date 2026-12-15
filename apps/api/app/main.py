@@ -83,17 +83,41 @@ class ExecutionCreate(BaseModel):
     workspace: str | None = None
     permission_mode: str = "read_only"
     context: dict[str, object] = Field(default_factory=dict)
+    project_id: str | None = None
+
+
+class ProjectCreate(BaseModel):
+    path: str
+    name: str | None = None
+
+
+@app.get("/api/projects")
+def projects_catalog():
+    projects = execution_store.list_projects()
+    if not projects:
+        projects = [execution_store.create_project(str(Path(__file__).parents[3]))]
+    return {"items": projects}
+
+
+@app.post("/api/projects", status_code=201)
+def create_project(payload: ProjectCreate):
+    try:
+        return execution_store.create_project(payload.path, payload.name)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.get("/api/executions")
-def executions_catalog():
-    return {"items": execution_store.list()}
+def executions_catalog(project_id: str | None = None):
+    return {"items": execution_store.list(project_id=project_id)}
 
 
 @app.post("/api/executions", status_code=201)
 def create_execution(payload: ExecutionCreate):
     try:
-        return execution_store.create(payload.prompt, payload.executor_id, payload.workspace, payload.permission_mode, payload.context)
+        return execution_store.create(payload.prompt, payload.executor_id, payload.workspace, payload.permission_mode, payload.context, payload.project_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="项目不存在") from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 

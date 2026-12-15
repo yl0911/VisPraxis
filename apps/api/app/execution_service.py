@@ -76,12 +76,64 @@ class ExecutionStore:
                 connection.execute("ALTER TABLE executions ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'read_only'")
             if "context_json" not in columns:
                 connection.execute("ALTER TABLE executions ADD COLUMN context_json TEXT NOT NULL DEFAULT '{}'")
+            if "project_id" not in columns:
+                connection.execute("ALTER TABLE executions ADD COLUMN project_id TEXT")
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+                    git_branch TEXT, created_at TEXT NOT NULL
+                )"""
+            )
+            connection.execute(
+                """UPDATE executions SET project_id = (
+                    SELECT projects.id FROM projects WHERE projects.path = executions.workspace
+                ) WHERE project_id IS NULL AND EXISTS (
+                    SELECT 1 FROM projects WHERE projects.path = executions.workspace
+                )"""
+            )
             connection.execute(
                 "UPDATE executions SET status = 'interrupted', finished_at = ? WHERE status IN ('starting', 'running', 'stopping')",
                 (_now(),),
             )
 
-    def create(self, prompt: str, executor_id: str, workspace: str | None = None, permission_mode: str = "read_only", context: dict[str, object] | None = None) -> dict[str, object]:
+    def create_project(self, path: str, name: str | None = None) -> dict[str, object]:
+        root = Path(path).expanduser().resolve()
+        if not root.is_dir():
+            raise ValueError("项目目录不存在")
+        project_name = (name or root.name).strip()
+        if not project_name:
+            raise ValueError("项目名称不能为空")
+        branch = self._git_output(str(root), ["branch", "--show-current"]) or None
+        with self._connect() as connection:
+            existing = connection.execute("SELECT * FROM projects WHERE path = ?", (str(root),)).fetchone()
+            if existing:
+                connection.execute("UPDATE projects SET name = ?, git_branch = ? WHERE id = ?", (project_name, branch, existing["id"]))
+                project_id = existing["id"]
+            else:
+                project_id = uuid4().hex
+                connection.execute(
+                    "INSERT INTO projects (id,name,path,git_branch,created_at) VALUES (?,?,?,?,?)",
+                    (project_id, project_name, str(root), branch, _now()),
+                )
+            connection.execute(
+                "UPDATE executions SET project_id = ? WHERE project_id IS NULL AND workspace = ?",
+                (project_id, str(root)),
+            )
+        return self.get_project(project_id)
+
+    def list_projects(self) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            rows = connection.execute("SELECT * FROM projects ORDER BY created_at ASC").fetchall()
+        return [dict(row) for row in rows]
+
+    def get_project(self, project_id: str) -> dict[str, object]:
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not row:
+            raise KeyError(project_id)
+        return dict(row)
+
+    def create(self, prompt: str, executor_id: str, workspace: str | None = None, permission_mode: str = "read_only", context: dict[str, object] | None = None, project_id: str | None = None) -> dict[str, object]:
         prompt = prompt.strip()
         if not prompt:
             raise ValueError("任务描述不能为空")
@@ -89,7 +141,8 @@ class ExecutionStore:
             raise ValueError("未知执行器")
         if permission_mode not in {"read_only", "workspace_write"}:
             raise ValueError("未知权限模式")
-        root = Path(workspace).expanduser().resolve() if workspace else Path(__file__).parents[3].resolve()
+        project = self.get_project(project_id) if project_id else None
+        root = Path(str(project["path"])).resolve() if project else (Path(workspace).expanduser().resolve() if workspace else Path(__file__).parents[3].resolve())
         if not root.is_dir():
             raise ValueError("工作目录不存在")
         execution_id = uuid4().hex
@@ -102,8 +155,8 @@ class ExecutionStore:
             raise ValueError("任务上下文过大")
         with self._connect() as connection:
             connection.execute(
-                "INSERT INTO executions (id,title,prompt,executor_id,workspace,status,created_at,log_path,permission_mode,context_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (execution_id, title, prompt, executor_id, str(root), "draft", created_at, str(log_path), permission_mode, context_json),
+                "INSERT INTO executions (id,title,prompt,executor_id,workspace,status,created_at,log_path,permission_mode,context_json,project_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (execution_id, title, prompt, executor_id, str(root), "draft", created_at, str(log_path), permission_mode, context_json, project_id),
             )
         return self.get(execution_id)
 
@@ -117,9 +170,12 @@ class ExecutionStore:
             item["context"] = {}
         return item
 
-    def list(self, limit: int = 50) -> list[dict[str, object]]:
+    def list(self, limit: int = 50, project_id: str | None = None) -> list[dict[str, object]]:
         with self._connect() as connection:
-            rows = connection.execute("SELECT * FROM executions ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            if project_id:
+                rows = connection.execute("SELECT * FROM executions WHERE project_id = ? ORDER BY created_at DESC LIMIT ?", (project_id, limit)).fetchall()
+            else:
+                rows = connection.execute("SELECT * FROM executions ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [self._record(row) for row in rows]
 
     def get(self, execution_id: str) -> dict[str, object]:

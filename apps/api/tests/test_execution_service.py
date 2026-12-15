@@ -29,6 +29,25 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
     ]
 
 
+def test_projects_bind_and_filter_executions(tmp_path):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    first_root.mkdir()
+    second_root.mkdir()
+
+    first = store.create_project(str(first_root))
+    second = store.create_project(str(second_root), "第二项目")
+    task = store.create("project task", "codex", project_id=first["id"])
+
+    assert first["name"] == "first"
+    assert second["name"] == "第二项目"
+    assert task["workspace"] == str(first_root.resolve())
+    assert task["project_id"] == first["id"]
+    assert [item["id"] for item in store.list(project_id=first["id"])] == [task["id"]]
+    assert store.list(project_id=second["id"]) == []
+
+
 def test_execution_store_rejects_unknown_executor(tmp_path):
     store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
 

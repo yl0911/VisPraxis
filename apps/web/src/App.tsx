@@ -84,7 +84,15 @@ interface ExecutionInfo {
   created_at: string;
   error?: string | null;
   permission_mode: "read_only" | "workspace_write";
+  project_id?: string | null;
   context?: { resources?: ContextOption[] };
+}
+interface ProjectInfo {
+  id: string;
+  name: string;
+  path: string;
+  git_branch?: string | null;
+  created_at: string;
 }
 interface ContextOption {
   id: string;
@@ -369,11 +377,19 @@ function LocalWorkspace({
   const [selectedContexts, setSelectedContexts] = useState<ContextOption[]>([]);
   const [contextPicker, setContextPicker] = useState<"data" | "capability" | null>(null);
   const [contextSearch, setContextSearch] = useState("");
-  const loadExecutions = () => fetch("/api/executions")
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState("");
+  const [projectPicker, setProjectPicker] = useState(false);
+  const [projectName, setProjectName] = useState("");
+  const [projectPath, setProjectPath] = useState("");
+  const [projectRoots, setProjectRoots] = useState<string[]>([]);
+  const [projectParent, setProjectParent] = useState<string | null>(null);
+  const [projectDirectories, setProjectDirectories] = useState<{ name: string; path: string }[]>([]);
+  const loadExecutions = (projectId = activeProjectId) => fetch(`/api/executions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`)
     .then((response) => response.ok ? response.json() : Promise.reject())
     .then((payload: { items: ExecutionInfo[] }) => {
       setExecutions(payload.items);
-      setSelectedExecution((current) => current || payload.items[0]?.id);
+      setSelectedExecution((current) => current && payload.items.some((item) => item.id === current) ? current : payload.items[0]?.id);
     });
   useEffect(() => {
     fetch("/api/executors")
@@ -384,11 +400,15 @@ function LocalWorkspace({
         if (firstAvailable) setActiveExecutor(firstAvailable.id);
       })
       .catch(() => setExecutors([]));
-    loadExecutions().catch(() => setTaskMessage("任务记录读取失败"));
+    fetch("/api/projects").then((response) => response.json()).then((payload: { items: ProjectInfo[] }) => {
+      setProjects(payload.items);
+      const first = payload.items[0];
+      if (first) { setActiveProjectId(first.id); loadExecutions(first.id).catch(() => setTaskMessage("任务记录读取失败")); }
+    }).catch(() => setTaskMessage("项目列表读取失败"));
   }, []);
   useEffect(() => {
     if (!executions.some((item) => ["starting", "running", "stopping"].includes(item.status))) return;
-    const timer = window.setInterval(() => loadExecutions().catch(() => undefined), 1800);
+    const timer = window.setInterval(() => loadExecutions(activeProjectId).catch(() => undefined), 1800);
     return () => window.clearInterval(timer);
   }, [executions]);
   const currentExecution = executions.find((item) => item.id === selectedExecution);
@@ -410,7 +430,7 @@ function LocalWorkspace({
     const value = prompt.trim();
     if (!value) return;
     setTaskMessage("正在保存任务草稿...");
-    const response = await fetch("/api/executions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: value, executor_id: activeExecutor, permission_mode: permissionMode, context: { resources: selectedContexts } }) });
+    const response = await fetch("/api/executions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: value, executor_id: activeExecutor, permission_mode: permissionMode, project_id: activeProjectId || null, context: { resources: selectedContexts } }) });
     if (!response.ok) { setTaskMessage("任务草稿保存失败"); return; }
     const created = await response.json() as ExecutionInfo;
     setPrompt(""); setSelectedExecution(created.id); setTaskMessage("任务草稿已保存到本机");
@@ -430,6 +450,30 @@ function LocalWorkspace({
     }
   };
   const toggleContext = (option: ContextOption) => setSelectedContexts((items) => items.some((item) => item.id === option.id) ? items.filter((item) => item.id !== option.id) : [...items, option]);
+  const browseProjectDirectory = async (path?: string) => {
+    if (!path) {
+      const payload = await fetch("/api/filesystem/roots").then((response) => response.json()) as { items: string[] };
+      setProjectRoots(payload.items); setProjectPath(""); setProjectParent(null); setProjectDirectories([]); return;
+    }
+    const response = await fetch(`/api/filesystem/directories?path=${encodeURIComponent(path)}`);
+    if (!response.ok) { setTaskMessage("项目目录读取失败"); return; }
+    const payload = await response.json() as { path: string; parent: string | null; items: { name: string; path: string }[] };
+    setProjectPath(payload.path); setProjectParent(payload.parent); setProjectDirectories(payload.items);
+  };
+  const registerProject = async () => {
+    if (!projectPath) return;
+    const response = await fetch("/api/projects", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: projectPath, name: projectName || null }) });
+    const payload = await response.json();
+    if (!response.ok) { setTaskMessage(payload.detail || "项目添加失败"); return; }
+    const project = payload as ProjectInfo;
+    setProjects((items) => [...items.filter((item) => item.id !== project.id), project]);
+    setActiveProjectId(project.id); setExecutions([]); setSelectedExecution(undefined); setProjectPicker(false); setProjectName("");
+    await loadExecutions(project.id);
+  };
+  const switchProject = async (projectId: string) => {
+    setActiveProjectId(projectId); setSelectedExecution(undefined); setExecutions([]);
+    await loadExecutions(projectId);
+  };
   const changeExecution = async (execution: ExecutionInfo, action: "start" | "cancel") => {
     setTaskMessage(action === "start" ? "正在启动执行器..." : "正在停止任务...");
     const response = await fetch(`/api/executions/${execution.id}/${action}`, { method: "POST" });
@@ -439,18 +483,20 @@ function LocalWorkspace({
   };
   const runningCount = executions.filter((item) => ["starting", "running", "stopping"].includes(item.status)).length;
   const visibleContextOptions = contextOptions.filter((option) => (contextPicker === "capability" ? option.kind === "capability" : option.kind !== "capability") && (!contextSearch || `${option.name} ${option.summary} ${option.type || ""}`.toLowerCase().includes(contextSearch.toLowerCase())));
+  const activeProject = projects.find((item) => item.id === activeProjectId);
   return (
     <div className="agent-workspace">
       <aside className="agent-rail">
-        <header><span><Bot size={18} /></span><div><b>本地任务</b><small>按项目持续保留上下文</small></div><button><Plus size={15} /></button></header>
-        <button className="task-session active"><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
+        <header><span><Bot size={18} /></span><div><b>本地任务</b><small>按项目持续保留上下文</small></div><button title="添加项目" onClick={() => { setProjectPicker(true); browseProjectDirectory(); }}><Plus size={15} /></button></header>
+        <div className="project-switch"><FolderTree size={13} /><select value={activeProjectId} onChange={(event) => switchProject(event.target.value)}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select><small>{activeProject?.git_branch || "本地目录"}</small></div>
+        <button className={`task-session ${!currentExecution ? "active" : ""}`} onClick={() => setSelectedExecution(undefined)}><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
         {executions.map((execution) => <div className={`task-session ${selectedExecution === execution.id ? "active" : ""}`} key={execution.id}><button onClick={() => setSelectedExecution(execution.id)}><i className={execution.status} /><span><b>{execution.title}</b><small>{execution.executor_id} · {execution.permission_mode === "workspace_write" ? "可修改" : "只读"} · {execution.status}</small></span></button>{execution.status === "draft" && <button className="task-run" onClick={() => changeExecution(execution, "start")}><Play size={12} /></button>}{["starting", "running"].includes(execution.status) && <button className="task-run stop" onClick={() => changeExecution(execution, "cancel")}><X size={12} /></button>}</div>)}
         <footer><span><HardDrive size={13} />所有记录仅保存在本机</span></footer>
       </aside>
 
       <section className="agent-chat">
         <header>
-          <div><span><Terminal size={17} /></span><div><b>Agent 工作台</b><small>描述目标，VisPraxis 负责准备数据、能力与项目上下文</small></div></div>
+          <div><span><Terminal size={17} /></span><div><b>{activeProject?.name || "Agent 工作台"}</b><small>{activeProject?.path || "先选择本地项目，再描述任务"}</small></div></div>
           <div className="executor-switch">
             {executors.map((executor) => <button className={activeExecutor === executor.id ? "active" : ""} disabled={!executor.available} onClick={() => setActiveExecutor(executor.id)} key={executor.id}><i className={executor.available ? "online" : ""} />{executor.name}</button>)}
           </div>
@@ -474,11 +520,13 @@ function LocalWorkspace({
 
       <aside className="workspace-context">
         <header><b>任务上下文</b><small>执行前自动整理</small></header>
+        <section className="project-context-card"><span><FolderTree size={15} />当前项目</span><strong>{activeProject?.name || "未选择"}</strong><small>{activeProject?.git_branch ? `Git · ${activeProject.git_branch}` : "本地项目目录"}</small><code>{activeProject?.path || "请添加项目"}</code></section>
         <section><span><Database size={15} />标准数据</span><strong>{selectedContexts.filter((item) => item.kind !== "capability").length}</strong><small>已附加到下一任务</small><button onClick={openData}>查看数据中心</button></section>
         <section><span><Boxes size={15} />能力与工具</span><strong>{selectedContexts.filter((item) => item.kind === "capability").length}</strong><small>已附加到下一任务</small><button onClick={openCapabilities}>查看能力中心</button></section>
         <section className="parallel-slots"><span><Workflow size={15} />并行任务 · {runningCount}</span><div><i className={runningCount > 0 ? "busy" : "ready"} /><b>{runningCount > 0 ? "执行中" : "空闲"}</b><small>{runningCount > 0 ? `${runningCount} 个任务正在运行` : "尚无运行任务"}</small></div><div><i /><b>可并行</b><small>可分配其他 CLI</small></div></section>
       </aside>
       {contextPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setContextPicker(null); }}><section className="context-picker"><header><span>{contextPicker === "data" ? <Database size={18} /> : <Boxes size={18} />}<div><b>{contextPicker === "data" ? "添加数据上下文" : "添加能力上下文"}</b><small>只保存资源摘要，不自动读取全部图像或文件</small></div></span><button onClick={() => setContextPicker(null)}><X size={15} /></button></header><label><Search size={14} /><input value={contextSearch} onChange={(event) => setContextSearch(event.target.value)} placeholder="检索名称、说明或类型" /></label><div className="context-option-list">{!contextLoading && visibleContextOptions.map((option) => { const selected = selectedContexts.some((item) => item.id === option.id); return <button className={selected ? "selected" : ""} onClick={() => toggleContext(option)} key={option.id}><i>{option.kind === "capability" ? <Boxes size={15} /> : <Database size={15} />}</i><span><b>{option.name}</b><small>{option.kind === "capability" ? `${option.type || "能力"} · ${option.invocation || "未填写调用方式"}` : option.kind === "dataset" ? "标准数据集" : "原始数据源"}</small><p>{option.summary}</p></span><em>{selected ? <Check size={14} /> : <Plus size={14} />}</em></button>; })}{contextLoading && <p className="context-picker-empty">正在整理资源上下文…</p>}{!contextLoading && visibleContextOptions.length === 0 && <p className="context-picker-empty">没有匹配的资源</p>}</div><footer><span>已选择 <b>{selectedContexts.length}</b> 项</span><button onClick={() => setContextPicker(null)}>完成</button></footer></section></div>}
+      {projectPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProjectPicker(false); }}><section className="context-picker project-picker"><header><span><FolderTree size={18} /><div><b>添加本地项目</b><small>项目目录是 Agent 的固定工作范围，默认使用目录名</small></div></span><button onClick={() => setProjectPicker(false)}><X size={15} /></button></header><div className="project-fields"><label><span>项目名称（可选）</span><input value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder={projectPath ? projectPath.split(/[\\/]/).filter(Boolean).at(-1) : "默认使用目录名称"} /></label><label><span>项目目录</span><input value={projectPath} onChange={(event) => setProjectPath(event.target.value)} placeholder="选择或输入本地目录" /></label></div><nav><button disabled={!projectParent} onClick={() => projectParent && browseProjectDirectory(projectParent)}><ChevronLeft size={13} />上一级</button><button onClick={() => browseProjectDirectory()}><HardDrive size={13} />磁盘</button></nav><div className="project-directory-list">{!projectPath ? projectRoots.map((root) => <button onClick={() => browseProjectDirectory(root)} key={root}><HardDrive size={14} /><span>{root}</span><ChevronRight size={13} /></button>) : projectDirectories.length ? projectDirectories.map((entry) => <button onClick={() => browseProjectDirectory(entry.path)} key={entry.path}><Folder size={14} /><span>{entry.name}</span><ChevronRight size={13} /></button>) : <p>当前目录没有可见子目录，可直接添加此目录</p>}</div><footer><code>{projectPath || "请选择项目目录"}</code><button disabled={!projectPath} onClick={registerProject}>添加项目</button></footer></section></div>}
     </div>
   );
 }

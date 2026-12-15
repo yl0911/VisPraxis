@@ -371,6 +371,9 @@ p {
   display: grid;
   place-items: center;
 }
+.project-switch { margin: 8px 8px 0; padding: 8px 9px; border: 1px solid #dce5df; border-radius: 7px; background: #fff; color: #47705a; display: grid; grid-template-columns: 17px minmax(0, 1fr); align-items: center; gap: 2px 6px; }
+.project-switch select { min-width: 0; border: 0; outline: 0; background: transparent; color: #34483c; font-size: 9px; font-weight: 600; }
+.project-switch small { grid-column: 2; color: #929b95; font-size: 7px; }
 .task-session {
   width: calc(100% - 16px);
   min-height: 54px;
@@ -500,6 +503,9 @@ p {
 .workspace-context > section > strong { margin-top: 7px; color: #24392c; font-size: 22px; }
 .workspace-context > section > small { color: #969e98; font-size: 8px; }
 .workspace-context > section > button { margin-top: 7px; padding: 7px 0 0; border: 0; border-top: 1px solid #eef1ef; background: transparent; color: #357656; text-align: left; font-size: 8px; }
+.workspace-context > .project-context-card { background: #edf5f0; border-color: #cedfd4; }
+.workspace-context > .project-context-card > strong { margin-top: 4px; font-size: 14px; }
+.project-context-card code { margin-top: 5px; color: #78847c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 7px; }
 .parallel-slots > div { padding: 8px; border-radius: 5px; background: #f5f7f5; display: grid; grid-template-columns: 7px 1fr; gap: 3px 7px; align-items: center; }
 .parallel-slots > div i { width: 7px; height: 7px; border-radius: 50%; background: #bfc7c1; grid-row: span 2; }
 .parallel-slots > div i.ready { background: #40aa70; }
@@ -531,6 +537,21 @@ p {
 .context-picker > footer { min-height: 57px; padding: 10px 15px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; }
 .context-picker > footer span { color: #768078; font-size: 9px; }
 .context-picker > footer > button { height: 32px; padding: 0 15px; border: 0; border-radius: 6px; background: #286f4d; color: #fff; font-size: 9px; }
+.context-picker > footer > button:disabled { background: #cfd8d2; cursor: not-allowed; }
+.project-picker { grid-template-rows: auto auto auto minmax(170px, 1fr) auto; }
+.project-fields { padding: 12px 14px 4px; display: grid; grid-template-columns: 1fr 1.5fr; gap: 9px; }
+.project-fields label { display: grid; gap: 5px; }
+.project-fields span { color: #69756d; font-size: 8px; }
+.project-fields input { width: 100%; height: 34px; padding: 0 9px; border: 1px solid var(--line); border-radius: 6px; outline: 0; font-size: 9px; }
+.project-fields input:focus { border-color: #8db29b; }
+.project-picker > nav { padding: 8px 14px; border-bottom: 1px solid var(--line); display: flex; gap: 6px; }
+.project-picker > nav button { height: 28px; padding: 0 9px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: #657169; display: flex; align-items: center; gap: 5px; font-size: 8px; }
+.project-picker > nav button:disabled { opacity: .45; }
+.project-directory-list { padding: 7px 14px 14px; overflow: auto; }
+.project-directory-list > button { width: 100%; min-height: 34px; padding: 0 9px; border: 0; border-radius: 5px; background: transparent; color: #526058; display: grid; grid-template-columns: 18px minmax(0, 1fr) 14px; align-items: center; gap: 7px; text-align: left; font-size: 9px; }
+.project-directory-list > button:hover { background: #f0f6f2; }
+.project-directory-list > p { min-height: 100px; color: #89928b; display: grid; place-items: center; font-size: 8px; }
+.project-picker > footer code { min-width: 0; color: #6f7972; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 8px; }
 @media (max-width: 1180px) {
   .agent-workspace { grid-template-columns: 190px minmax(420px, 1fr); }
   .workspace-context { display: none; }
