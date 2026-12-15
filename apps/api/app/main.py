@@ -146,6 +146,16 @@ def start_execution(execution_id: str):
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+@app.post("/api/executions/{execution_id}/duplicate", status_code=201)
+def duplicate_execution(execution_id: str):
+    try:
+        return execution_store.duplicate(execution_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
 @app.post("/api/executions/{execution_id}/cancel")
 def cancel_execution(execution_id: str):
     try:

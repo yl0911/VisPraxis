@@ -78,6 +78,8 @@ class ExecutionStore:
                 connection.execute("ALTER TABLE executions ADD COLUMN context_json TEXT NOT NULL DEFAULT '{}'")
             if "project_id" not in columns:
                 connection.execute("ALTER TABLE executions ADD COLUMN project_id TEXT")
+            if "parent_execution_id" not in columns:
+                connection.execute("ALTER TABLE executions ADD COLUMN parent_execution_id TEXT")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
@@ -155,7 +157,7 @@ class ExecutionStore:
             connection.execute("UPDATE projects SET context_json = ? WHERE id = ?", (context_json, project_id))
         return self.get_project(project_id)
 
-    def create(self, prompt: str, executor_id: str, workspace: str | None = None, permission_mode: str = "read_only", context: dict[str, object] | None = None, project_id: str | None = None) -> dict[str, object]:
+    def create(self, prompt: str, executor_id: str, workspace: str | None = None, permission_mode: str = "read_only", context: dict[str, object] | None = None, project_id: str | None = None, parent_execution_id: str | None = None) -> dict[str, object]:
         prompt = prompt.strip()
         if not prompt:
             raise ValueError("任务描述不能为空")
@@ -177,10 +179,25 @@ class ExecutionStore:
             raise ValueError("任务上下文过大")
         with self._connect() as connection:
             connection.execute(
-                "INSERT INTO executions (id,title,prompt,executor_id,workspace,status,created_at,log_path,permission_mode,context_json,project_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (execution_id, title, prompt, executor_id, str(root), "draft", created_at, str(log_path), permission_mode, context_json, project_id),
+                "INSERT INTO executions (id,title,prompt,executor_id,workspace,status,created_at,log_path,permission_mode,context_json,project_id,parent_execution_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (execution_id, title, prompt, executor_id, str(root), "draft", created_at, str(log_path), permission_mode, context_json, project_id, parent_execution_id),
             )
-        return self.get(execution_id)
+        record = self.get(execution_id)
+        (log_path.parent / "task.json").write_text(
+            json.dumps({key: value for key, value in record.items() if key not in {"log_path"}}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return record
+
+    def duplicate(self, execution_id: str) -> dict[str, object]:
+        source = self.get(execution_id)
+        return self.create(
+            str(source["prompt"]), str(source["executor_id"]), str(source["workspace"]),
+            str(source.get("permission_mode") or "read_only"),
+            source.get("context") if isinstance(source.get("context"), dict) else {},
+            str(source["project_id"]) if source.get("project_id") else None,
+            execution_id,
+        )
 
     @staticmethod
     def _record(row: sqlite3.Row) -> dict[str, object]:

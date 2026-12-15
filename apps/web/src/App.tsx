@@ -85,6 +85,7 @@ interface ExecutionInfo {
   error?: string | null;
   permission_mode: "read_only" | "workspace_write";
   project_id?: string | null;
+  parent_execution_id?: string | null;
   context?: { resources?: ContextOption[] };
 }
 interface ProjectInfo {
@@ -492,6 +493,15 @@ function LocalWorkspace({
     setTaskMessage(action === "start" ? "任务已开始运行" : "正在停止任务");
     await loadExecutions();
   };
+  const duplicateExecution = async (execution: ExecutionInfo) => {
+    setTaskMessage("正在复用任务快照...");
+    const response = await fetch(`/api/executions/${execution.id}/duplicate`, { method: "POST" });
+    if (!response.ok) { setTaskMessage("任务快照复用失败"); return; }
+    const created = await response.json() as ExecutionInfo;
+    await loadExecutions(activeProjectId);
+    setSelectedExecution(created.id);
+    setTaskMessage("已按原快照创建新草稿，可确认后运行");
+  };
   const runningCount = executions.filter((item) => ["starting", "running", "stopping"].includes(item.status)).length;
   const visibleContextOptions = contextOptions.filter((option) => (contextPicker === "capability" ? option.kind === "capability" : option.kind !== "capability") && (!contextSearch || `${option.name} ${option.summary} ${option.type || ""}`.toLowerCase().includes(contextSearch.toLowerCase())));
   const activeProject = projects.find((item) => item.id === activeProjectId);
@@ -521,7 +531,7 @@ function LocalWorkspace({
             <button onClick={() => openContextPicker("capability")}><Boxes size={17} /><span><b>选择已有能力</b><small>脚本、模型、服务与执行器</small></span><Plus size={14} /></button>
           </div>
         </div>}
-        {currentExecution && <div className="chat-drafts"><article><span>你</span><p>{currentExecution.prompt}</p><small>{currentExecution.workspace}</small></article>{currentExecution.context?.resources && currentExecution.context.resources.length > 0 && <div className="execution-context-row">{currentExecution.context.resources.map((resource) => <span key={resource.id}>{resource.kind === "capability" ? <Boxes size={11} /> : <Database size={11} />}{resource.name}</span>)}</div>}<div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿已准备" : `任务状态：${currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span>{currentExecution.status === "draft" && <button onClick={() => changeExecution(currentExecution, "start")}><Play size={12} />运行</button>}</div>{executionEvents.map((event, index) => { const text = executionEventText(event); return text ? <article className="agent-event" key={index}><span><Bot size={12} /></span><p>{text}</p></article> : null; })}{executionResult && <section className={`execution-result ${executionResult.status}`}><header><span><FileCheck2 size={15} /><b>执行结果</b></span><em>{executionResult.status}</em></header>{executionResult.final_message && <p>{executionResult.final_message}</p>}<div><span><small>事件</small><b>{executionResult.event_count}</b></span><span><small>本次修改</small><b>{executionResult.changed_by_execution?.length ?? executionResult.newly_changed_files.length}</b></span><span><small>退出码</small><b>{executionResult.exit_code ?? "-"}</b></span></div>{(executionResult.changed_by_execution || executionResult.newly_changed_files).length > 0 && <ul>{(executionResult.changed_by_execution || executionResult.newly_changed_files).map((file) => <li key={file}>{file}</li>)}</ul>}</section>}</div>}
+        {currentExecution && <div className="chat-drafts"><article><span>你</span><p>{currentExecution.prompt}</p><small>{currentExecution.workspace}{currentExecution.parent_execution_id ? " · 由历史任务快照复用" : ""}</small></article>{currentExecution.context?.resources && currentExecution.context.resources.length > 0 && <div className="execution-context-row">{currentExecution.context.resources.map((resource) => <span key={resource.id}>{resource.kind === "capability" ? <Boxes size={11} /> : <Database size={11} />}{resource.name}</span>)}</div>}<div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿已准备" : `任务状态：${currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span>{currentExecution.status === "draft" && <button onClick={() => changeExecution(currentExecution, "start")}><Play size={12} />运行</button>}</div>{executionEvents.map((event, index) => { const text = executionEventText(event); return text ? <article className="agent-event" key={index}><span><Bot size={12} /></span><p>{text}</p></article> : null; })}{executionResult && <section className={`execution-result ${executionResult.status}`}><header><span><FileCheck2 size={15} /><b>执行结果</b></span><div><em>{executionResult.status}</em><button onClick={() => duplicateExecution(currentExecution)}><RefreshCw size={11} />复用为新任务</button></div></header>{executionResult.final_message && <p>{executionResult.final_message}</p>}<div><span><small>事件</small><b>{executionResult.event_count}</b></span><span><small>本次修改</small><b>{executionResult.changed_by_execution?.length ?? executionResult.newly_changed_files.length}</b></span><span><small>退出码</small><b>{executionResult.exit_code ?? "-"}</b></span></div>{(executionResult.changed_by_execution || executionResult.newly_changed_files).length > 0 && <ul>{(executionResult.changed_by_execution || executionResult.newly_changed_files).map((file) => <li key={file}>{file}</li>)}</ul>}</section>}</div>}
         <footer className="chat-composer">
           {selectedContexts.length > 0 && <div className="composer-contexts">{selectedContexts.map((context) => <span key={context.id}>{context.kind === "capability" ? <Boxes size={10} /> : <Database size={10} />}{context.name}<button onClick={() => toggleContext(context)}><X size={9} /></button></span>)}</div>}
           <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submitDraft(); } }} placeholder="描述任务，例如：分析 geometry 最新版本失败样本，并判断优先调参、扩展纯算模块还是准备训练数据……" />

@@ -477,7 +477,9 @@ p {
 .execution-result > header { display: flex; align-items: center; justify-content: space-between; }
 .execution-result > header span { display: flex; align-items: center; gap: 6px; color: #306e50; }
 .execution-result > header b { font-size: 10px; }
+.execution-result > header > div { display: flex; align-items: center; gap: 6px; }
 .execution-result > header em { padding: 3px 6px; border-radius: 4px; background: #e0eee5; color: #347252; font-size: 7px; font-style: normal; }
+.execution-result > header button { height: 25px; padding: 0 7px; border: 1px solid #cbdcd1; border-radius: 5px; background: #fff; color: #347252; display: flex; align-items: center; gap: 4px; font-size: 8px; }
 .execution-result > p { margin-top: 11px; color: #4f5c54; font-size: 9px; line-height: 1.65; white-space: pre-wrap; }
 .execution-result > div { margin-top: 12px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
 .execution-result > div span { padding: 8px; border-radius: 5px; background: #fff; display: grid; gap: 3px; }

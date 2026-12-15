@@ -27,6 +27,15 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
         {"type": "message", "text": "ready"},
         {"type": "output", "text": "plain output"},
     ]
+    task_snapshot = tmp_path / "executions" / created["id"] / "task.json"
+    assert task_snapshot.exists()
+    assert "分析最新失败样本" in task_snapshot.read_text(encoding="utf-8")
+
+    duplicated = store.duplicate(created["id"])
+    assert duplicated["status"] == "draft"
+    assert duplicated["prompt"] == created["prompt"]
+    assert duplicated["parent_execution_id"] == created["id"]
+    assert duplicated["id"] != created["id"]
 
 
 def test_projects_bind_and_filter_executions(tmp_path):
