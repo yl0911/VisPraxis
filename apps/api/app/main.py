@@ -56,7 +56,8 @@ from .models import (
 )
 from .repository import Repository, create_repository
 from .scanner import scan_local_source
-from .execution_service import detect_executors
+from .execution_service import detect_executors, execution_store
+from pydantic import BaseModel
 
 app = FastAPI(title="VisPraxis Data Center API", version="0.2.0")
 app.add_middleware(
@@ -74,6 +75,53 @@ _managed_storage_cache_lock = threading.Lock()
 @app.get("/api/executors")
 def executors_catalog():
     return {"items": detect_executors()}
+
+
+class ExecutionCreate(BaseModel):
+    prompt: str
+    executor_id: str = "codex"
+    workspace: str | None = None
+
+
+@app.get("/api/executions")
+def executions_catalog():
+    return {"items": execution_store.list()}
+
+
+@app.post("/api/executions", status_code=201)
+def create_execution(payload: ExecutionCreate):
+    try:
+        return execution_store.create(payload.prompt, payload.executor_id, payload.workspace)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/executions/{execution_id}/start")
+def start_execution(execution_id: str):
+    try:
+        return execution_store.start(execution_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/executions/{execution_id}/cancel")
+def cancel_execution(execution_id: str):
+    try:
+        return execution_store.cancel(execution_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/executions/{execution_id}/events")
+def execution_events(execution_id: str, tail: int = Query(200, ge=1, le=1000)):
+    try:
+        return {"items": execution_store.events(execution_id, tail)}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
 
 
 def _invalidate_managed_storage_cache() -> None:

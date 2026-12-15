@@ -74,6 +74,16 @@ interface ExecutorInfo {
   executable?: string | null;
   supports_parallel: boolean;
 }
+interface ExecutionInfo {
+  id: string;
+  title: string;
+  prompt: string;
+  executor_id: string;
+  workspace: string;
+  status: "draft" | "starting" | "running" | "stopping" | "completed" | "failed" | "cancelled" | "interrupted";
+  created_at: string;
+  error?: string | null;
+}
 type View = "overview" | "preprocess" | "solutions" | "models" | "postprocess";
 const taskNames = {
   localization: "检测",
@@ -304,7 +314,15 @@ function LocalWorkspace({
   const [executors, setExecutors] = useState<ExecutorInfo[]>([]);
   const [activeExecutor, setActiveExecutor] = useState("codex");
   const [prompt, setPrompt] = useState("");
-  const [drafts, setDrafts] = useState<string[]>([]);
+  const [executions, setExecutions] = useState<ExecutionInfo[]>([]);
+  const [selectedExecution, setSelectedExecution] = useState<string>();
+  const [taskMessage, setTaskMessage] = useState("");
+  const loadExecutions = () => fetch("/api/executions")
+    .then((response) => response.ok ? response.json() : Promise.reject())
+    .then((payload: { items: ExecutionInfo[] }) => {
+      setExecutions(payload.items);
+      setSelectedExecution((current) => current || payload.items[0]?.id);
+    });
   useEffect(() => {
     fetch("/api/executors")
       .then((response) => response.ok ? response.json() : Promise.reject())
@@ -314,19 +332,38 @@ function LocalWorkspace({
         if (firstAvailable) setActiveExecutor(firstAvailable.id);
       })
       .catch(() => setExecutors([]));
+    loadExecutions().catch(() => setTaskMessage("任务记录读取失败"));
   }, []);
-  const submitDraft = () => {
+  useEffect(() => {
+    if (!executions.some((item) => ["starting", "running", "stopping"].includes(item.status))) return;
+    const timer = window.setInterval(() => loadExecutions().catch(() => undefined), 1800);
+    return () => window.clearInterval(timer);
+  }, [executions]);
+  const submitDraft = async () => {
     const value = prompt.trim();
     if (!value) return;
-    setDrafts((items) => [...items, value]);
-    setPrompt("");
+    setTaskMessage("正在保存任务草稿...");
+    const response = await fetch("/api/executions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: value, executor_id: activeExecutor }) });
+    if (!response.ok) { setTaskMessage("任务草稿保存失败"); return; }
+    const created = await response.json() as ExecutionInfo;
+    setPrompt(""); setSelectedExecution(created.id); setTaskMessage("任务草稿已保存到本机");
+    await loadExecutions();
   };
+  const changeExecution = async (execution: ExecutionInfo, action: "start" | "cancel") => {
+    setTaskMessage(action === "start" ? "正在启动执行器..." : "正在停止任务...");
+    const response = await fetch(`/api/executions/${execution.id}/${action}`, { method: "POST" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); setTaskMessage(payload.detail || "任务操作失败"); return; }
+    setTaskMessage(action === "start" ? "任务已开始运行" : "正在停止任务");
+    await loadExecutions();
+  };
+  const currentExecution = executions.find((item) => item.id === selectedExecution);
+  const runningCount = executions.filter((item) => ["starting", "running", "stopping"].includes(item.status)).length;
   return (
     <div className="agent-workspace">
       <aside className="agent-rail">
         <header><span><Bot size={18} /></span><div><b>本地任务</b><small>按项目持续保留上下文</small></div><button><Plus size={15} /></button></header>
         <button className="task-session active"><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
-        {drafts.map((draft, index) => <button className="task-session" key={`${draft}-${index}`}><i /><span><b>{draft}</b><small>任务草稿 · 等待执行</small></span></button>)}
+        {executions.map((execution) => <div className={`task-session ${selectedExecution === execution.id ? "active" : ""}`} key={execution.id}><button onClick={() => setSelectedExecution(execution.id)}><i className={execution.status} /><span><b>{execution.title}</b><small>{execution.executor_id} · {execution.status}</small></span></button>{execution.status === "draft" && <button className="task-run" onClick={() => changeExecution(execution, "start")}><Play size={12} /></button>}{["starting", "running"].includes(execution.status) && <button className="task-run stop" onClick={() => changeExecution(execution, "cancel")}><X size={12} /></button>}</div>)}
         <footer><span><HardDrive size={13} />所有记录仅保存在本机</span></footer>
       </aside>
 
@@ -346,10 +383,10 @@ function LocalWorkspace({
             <button onClick={openCapabilities}><Boxes size={17} /><span><b>选择已有能力</b><small>脚本、模型、服务与执行器</small></span><ArrowRight size={14} /></button>
           </div>
         </div>
-        {drafts.length > 0 && <div className="chat-drafts">{drafts.map((draft, index) => <article key={`${draft}-message-${index}`}><span>你</span><p>{draft}</p><small>已生成任务草稿；执行会话接入后可直接运行</small></article>)}</div>}
+        {currentExecution && <div className="chat-drafts"><article><span>你</span><p>{currentExecution.prompt}</p><small>{currentExecution.workspace}</small></article><div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿已准备" : `任务状态：${currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span>{currentExecution.status === "draft" && <button onClick={() => changeExecution(currentExecution, "start")}><Play size={12} />运行</button>}</div></div>}
         <footer className="chat-composer">
           <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submitDraft(); } }} placeholder="描述任务，例如：分析 geometry 最新版本失败样本，并判断优先调参、扩展纯算模块还是准备训练数据……" />
-          <div><span><button onClick={openData}><Database size={14} />数据</button><button onClick={openCapabilities}><Boxes size={14} />能力</button></span><small>{executors.find((item) => item.id === activeExecutor)?.name || "未检测到 CLI"}</small><button className="send-task" disabled={!prompt.trim()} onClick={submitDraft}><Send size={15} /></button></div>
+          <div><span><button onClick={openData}><Database size={14} />数据</button><button onClick={openCapabilities}><Boxes size={14} />能力</button></span><small>{taskMessage || executors.find((item) => item.id === activeExecutor)?.name || "未检测到 CLI"}</small><button className="send-task" disabled={!prompt.trim()} onClick={submitDraft}><Send size={15} /></button></div>
         </footer>
       </section>
 
@@ -357,7 +394,7 @@ function LocalWorkspace({
         <header><b>任务上下文</b><small>执行前自动整理</small></header>
         <section><span><Database size={15} />标准数据</span><strong>{data.images.length}</strong><small>当前可索引样本</small><button onClick={openData}>查看数据中心</button></section>
         <section><span><Boxes size={15} />能力与工具</span><strong>{executors.filter((item) => item.available).length}</strong><small>本机可用 CLI 执行器</small><button onClick={openCapabilities}>查看能力中心</button></section>
-        <section className="parallel-slots"><span><Workflow size={15} />并行任务</span><div><i className="ready" /><b>空闲</b><small>尚无运行任务</small></div><div><i /><b>空闲</b><small>可分配其他 CLI</small></div></section>
+        <section className="parallel-slots"><span><Workflow size={15} />并行任务 · {runningCount}</span><div><i className={runningCount > 0 ? "busy" : "ready"} /><b>{runningCount > 0 ? "执行中" : "空闲"}</b><small>{runningCount > 0 ? `${runningCount} 个任务正在运行` : "尚无运行任务"}</small></div><div><i /><b>可并行</b><small>可分配其他 CLI</small></div></section>
       </aside>
     </div>
   );

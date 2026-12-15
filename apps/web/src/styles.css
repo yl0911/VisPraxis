@@ -386,11 +386,17 @@ p {
   text-align: left;
 }
 .task-session.active { background: #e7f1eb; color: #244d35; }
-.task-session > i { width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: #b9c2bc; flex: 0 0 auto; }
-.task-session.active > i { background: #35a56b; box-shadow: 0 0 0 3px #d6eadf; }
+.task-session > button:first-child { min-width: 0; flex: 1; padding: 0; border: 0; background: transparent; color: inherit; display: flex; align-items: flex-start; gap: 9px; text-align: left; }
+.task-session button > i { width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: #b9c2bc; flex: 0 0 auto; }
+.task-session button > i.running,
+.task-session button > i.starting { background: #35a56b; box-shadow: 0 0 0 3px #d6eadf; }
+.task-session button > i.failed { background: #c86161; }
+.task-session button > i.completed { background: #4e8e6a; }
 .task-session span { min-width: 0; display: grid; gap: 4px; }
 .task-session b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
 .task-session small { color: #929a94; font-size: 8px; }
+.task-run { width: 25px; height: 25px; flex: 0 0 auto; padding: 0; border: 1px solid #c8d8ce; border-radius: 5px; background: #fff; color: #2f7753; display: grid; place-items: center; }
+.task-run.stop { color: #a14d4d; border-color: #e1caca; }
 .agent-rail > footer { margin-top: auto; padding: 12px; border-top: 1px solid var(--line); }
 .agent-rail > footer span { color: #89928c; font-size: 8px; display: flex; align-items: center; gap: 6px; }
 .agent-chat { min-width: 0; display: flex; flex-direction: column; background: #fff; }
@@ -452,6 +458,13 @@ p {
 .chat-drafts article > span { width: 24px; height: 24px; border-radius: 50%; background: #e5ede8; display: grid; place-items: center; font-size: 8px; }
 .chat-drafts p { padding: 10px 12px; border-radius: 8px 2px 8px 8px; background: #eaf4ee; color: #344b3d; font-size: 10px; line-height: 1.6; }
 .chat-drafts small { grid-column: 2; color: #9aa29c; font-size: 8px; }
+.execution-state { max-width: 78%; margin: 16px 0 0; padding: 11px 12px; border: 1px solid #dfe5e1; border-radius: 8px; background: #fafbfa; color: #657069; display: flex; align-items: center; gap: 9px; }
+.execution-state > span { min-width: 0; flex: 1; display: grid; gap: 4px; }
+.execution-state b { color: #34433a; font-size: 9px; }
+.execution-state small { color: #909991; font-size: 8px; }
+.execution-state > button { height: 27px; padding: 0 9px; border: 0; border-radius: 5px; background: #286f4d; color: #fff; display: flex; align-items: center; gap: 5px; font-size: 8px; }
+.execution-state.running { border-color: #b9d5c4; background: #f0f7f3; }
+.execution-state.failed { border-color: #e3c9c9; background: #fff7f7; }
 .chat-composer { width: min(760px, calc(100% - 40px)); margin: auto auto 18px; border: 1px solid #ccd8d0; border-radius: 10px; background: #fff; box-shadow: 0 8px 24px rgba(31, 58, 41, .07); overflow: hidden; }
 .chat-composer textarea { width: 100%; min-height: 78px; padding: 13px 14px 6px; border: 0; outline: 0; resize: none; color: #313c35; font: inherit; font-size: 10px; line-height: 1.6; }
 .chat-composer > div { padding: 7px 8px; display: flex; align-items: center; gap: 8px; }
@@ -469,6 +482,7 @@ p {
 .parallel-slots > div { padding: 8px; border-radius: 5px; background: #f5f7f5; display: grid; grid-template-columns: 7px 1fr; gap: 3px 7px; align-items: center; }
 .parallel-slots > div i { width: 7px; height: 7px; border-radius: 50%; background: #bfc7c1; grid-row: span 2; }
 .parallel-slots > div i.ready { background: #40aa70; }
+.parallel-slots > div i.busy { background: #df953d; box-shadow: 0 0 0 3px #f5e6d2; }
 .parallel-slots > div b { font-size: 8px; }
 .parallel-slots > div small { font-size: 7px; }
 @media (max-width: 1180px) {
