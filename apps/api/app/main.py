@@ -56,6 +56,7 @@ from .models import (
 )
 from .repository import Repository, create_repository
 from .scanner import scan_local_source
+from .execution_service import detect_executors
 
 app = FastAPI(title="VisPraxis Data Center API", version="0.2.0")
 app.add_middleware(
@@ -68,6 +69,11 @@ app.add_middleware(
 
 _managed_storage_cache: dict[str, object] = {"root": "", "created_at": 0.0, "assets": [], "image_count": 0}
 _managed_storage_cache_lock = threading.Lock()
+
+
+@app.get("/api/executors")
+def executors_catalog():
+    return {"items": detect_executors()}
 
 
 def _invalidate_managed_storage_cache() -> None:

@@ -4,6 +4,7 @@ import {
   Archive,
   ArrowRight,
   BarChart3,
+  Bot,
   Box,
   Boxes,
   Check,
@@ -38,10 +39,12 @@ import {
   RefreshCw,
   Scissors,
   Search,
+  Send,
   Server,
   Settings,
   SlidersHorizontal,
   TableProperties,
+  Terminal,
   TestTube2,
   Trash2,
   WandSparkles,
@@ -62,6 +65,14 @@ interface Payload {
   summary: DashboardSummary;
   sources: DataSource[];
   images: ImageRecord[];
+}
+interface ExecutorInfo {
+  id: string;
+  name: string;
+  description: string;
+  available: boolean;
+  executable?: string | null;
+  supports_parallel: boolean;
 }
 type View = "overview" | "preprocess" | "solutions" | "models" | "postprocess";
 const taskNames = {
@@ -290,52 +301,64 @@ function LocalWorkspace({
   openData: () => void;
   openCapabilities: () => void;
 }) {
+  const [executors, setExecutors] = useState<ExecutorInfo[]>([]);
+  const [activeExecutor, setActiveExecutor] = useState("codex");
+  const [prompt, setPrompt] = useState("");
+  const [drafts, setDrafts] = useState<string[]>([]);
+  useEffect(() => {
+    fetch("/api/executors")
+      .then((response) => response.ok ? response.json() : Promise.reject())
+      .then((payload: { items: ExecutorInfo[] }) => {
+        setExecutors(payload.items);
+        const firstAvailable = payload.items.find((item) => item.available);
+        if (firstAvailable) setActiveExecutor(firstAvailable.id);
+      })
+      .catch(() => setExecutors([]));
+  }, []);
+  const submitDraft = () => {
+    const value = prompt.trim();
+    if (!value) return;
+    setDrafts((items) => [...items, value]);
+    setPrompt("");
+  };
   return (
-    <div className="local-workspace">
-      <section className="local-intro">
-        <div>
-          <span className="local-kicker"><HardDrive size={14} />LOCAL FIRST</span>
-          <h2>先把数据和能力看清楚，<br />再决定下一步做什么。</h2>
-          <p>VisPraxis 当前只整理本机视觉数据与可复用能力。问题、决策、Agent 执行和结果留痕将在这两个事实中心之上建立。</p>
+    <div className="agent-workspace">
+      <aside className="agent-rail">
+        <header><span><Bot size={18} /></span><div><b>本地任务</b><small>按项目持续保留上下文</small></div><button><Plus size={15} /></button></header>
+        <button className="task-session active"><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
+        {drafts.map((draft, index) => <button className="task-session" key={`${draft}-${index}`}><i /><span><b>{draft}</b><small>任务草稿 · 等待执行</small></span></button>)}
+        <footer><span><HardDrive size={13} />所有记录仅保存在本机</span></footer>
+      </aside>
+
+      <section className="agent-chat">
+        <header>
+          <div><span><Terminal size={17} /></span><div><b>Agent 工作台</b><small>描述目标，VisPraxis 负责准备数据、能力与项目上下文</small></div></div>
+          <div className="executor-switch">
+            {executors.map((executor) => <button className={activeExecutor === executor.id ? "active" : ""} disabled={!executor.available} onClick={() => setActiveExecutor(executor.id)} key={executor.id}><i className={executor.available ? "online" : ""} />{executor.name}</button>)}
+          </div>
+        </header>
+        <div className="chat-empty">
+          <span><WandSparkles size={25} /></span>
+          <h2>今天要处理什么？</h2>
+          <p>可以直接描述业务问题，也可以先从标准数据或已登记能力中选择上下文。不同任务可交给不同 CLI 并行执行。</p>
+          <div className="context-shortcuts">
+            <button onClick={openData}><Database size={17} /><span><b>从数据开始</b><small>{data.sources.length} 个来源 · {data.images.length} 个索引样本</small></span><ArrowRight size={14} /></button>
+            <button onClick={openCapabilities}><Boxes size={17} /><span><b>选择已有能力</b><small>脚本、模型、服务与执行器</small></span><ArrowRight size={14} /></button>
+          </div>
         </div>
-        <div className="local-facts">
-          <article><small>本机数据来源</small><strong>{data.sources.length}</strong><span>已登记并可追踪</span></article>
-          <article><small>当前索引样本</small><strong>{data.images.length}</strong><span>可浏览、标注与比较</span></article>
-          <article><small>待人工确认</small><strong>{data.summary.needsReview}</strong><span>不会自动覆盖结论</span></article>
-        </div>
+        {drafts.length > 0 && <div className="chat-drafts">{drafts.map((draft, index) => <article key={`${draft}-message-${index}`}><span>你</span><p>{draft}</p><small>已生成任务草稿；执行会话接入后可直接运行</small></article>)}</div>}
+        <footer className="chat-composer">
+          <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submitDraft(); } }} placeholder="描述任务，例如：分析 geometry 最新版本失败样本，并判断优先调参、扩展纯算模块还是准备训练数据……" />
+          <div><span><button onClick={openData}><Database size={14} />数据</button><button onClick={openCapabilities}><Boxes size={14} />能力</button></span><small>{executors.find((item) => item.id === activeExecutor)?.name || "未检测到 CLI"}</small><button className="send-task" disabled={!prompt.trim()} onClick={submitDraft}><Send size={15} /></button></div>
+        </footer>
       </section>
 
-      <section className="center-launchers">
-        <button className="center-launch data-launch" onClick={openData}>
-          <span className="center-icon"><Database size={25} /></span>
-          <small>01 · 事实资产</small>
-          <h3>数据中心</h3>
-          <p>统一查看数据源、标准数据集、图像、XML 标注和版本关系，让目录重新具备业务含义。</p>
-          <div><span>{data.sources.length} 个来源</span><span>{data.images.length} 个索引样本</span></div>
-          <b>进入数据中心 <ArrowRight size={16} /></b>
-        </button>
-        <button className="center-launch capability-launch" onClick={openCapabilities}>
-          <span className="center-icon"><Boxes size={25} /></span>
-          <small>02 · 可复用能力</small>
-          <h3>能力中心</h3>
-          <p>集中登记脚本、模型、服务和 Agent 执行器，避免不同项目反复寻找工具、重建环境。</p>
-          <div><span>能力卡片</span><span>接入与适配</span></div>
-          <b>进入能力中心 <ArrowRight size={16} /></b>
-        </button>
-      </section>
-
-      <section className="core-next">
-        <header><span><WandSparkles size={16} />下一阶段核心</span><b>暂不扩展通用平台功能</b></header>
-        <div>
-          <article><i>1</i><span><b>发现问题</b><small>用数据变化、失败样本和业务告警形成证据。</small></span></article>
-          <ArrowRight size={18} />
-          <article><i>2</i><span><b>辅助决策</b><small>对比历史方案，生成可执行建议。</small></span></article>
-          <ArrowRight size={18} />
-          <article><i>3</i><span><b>调用 Agent</b><small>把清晰任务交给现有执行器完成。</small></span></article>
-          <ArrowRight size={18} />
-          <article><i>4</i><span><b>结果留痕</b><small>保存证据、动作、验证和最终结论。</small></span></article>
-        </div>
-      </section>
+      <aside className="workspace-context">
+        <header><b>任务上下文</b><small>执行前自动整理</small></header>
+        <section><span><Database size={15} />标准数据</span><strong>{data.images.length}</strong><small>当前可索引样本</small><button onClick={openData}>查看数据中心</button></section>
+        <section><span><Boxes size={15} />能力与工具</span><strong>{executors.filter((item) => item.available).length}</strong><small>本机可用 CLI 执行器</small><button onClick={openCapabilities}>查看能力中心</button></section>
+        <section className="parallel-slots"><span><Workflow size={15} />并行任务</span><div><i className="ready" /><b>空闲</b><small>尚无运行任务</small></div><div><i /><b>空闲</b><small>可分配其他 CLI</small></div></section>
+      </aside>
     </div>
   );
 }
