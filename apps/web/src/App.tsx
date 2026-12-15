@@ -93,6 +93,7 @@ interface ProjectInfo {
   path: string;
   git_branch?: string | null;
   created_at: string;
+  context?: { resources?: ContextOption[] };
 }
 interface ContextOption {
   id: string;
@@ -403,7 +404,7 @@ function LocalWorkspace({
     fetch("/api/projects").then((response) => response.json()).then((payload: { items: ProjectInfo[] }) => {
       setProjects(payload.items);
       const first = payload.items[0];
-      if (first) { setActiveProjectId(first.id); loadExecutions(first.id).catch(() => setTaskMessage("任务记录读取失败")); }
+      if (first) { setActiveProjectId(first.id); setSelectedContexts(first.context?.resources || []); loadExecutions(first.id).catch(() => setTaskMessage("任务记录读取失败")); }
     }).catch(() => setTaskMessage("项目列表读取失败"));
   }, []);
   useEffect(() => {
@@ -449,7 +450,16 @@ function LocalWorkspace({
       setContextLoading(false);
     }
   };
-  const toggleContext = (option: ContextOption) => setSelectedContexts((items) => items.some((item) => item.id === option.id) ? items.filter((item) => item.id !== option.id) : [...items, option]);
+  const toggleContext = async (option: ContextOption) => {
+    const next = selectedContexts.some((item) => item.id === option.id) ? selectedContexts.filter((item) => item.id !== option.id) : [...selectedContexts, option];
+    setSelectedContexts(next);
+    if (!activeProjectId) return;
+    const response = await fetch(`/api/projects/${activeProjectId}/context`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ context: { resources: next } }) });
+    if (!response.ok) { setTaskMessage("项目资源保存失败"); return; }
+    const updated = await response.json() as ProjectInfo;
+    setProjects((items) => items.map((item) => item.id === updated.id ? updated : item));
+    setTaskMessage("项目默认资源已保存");
+  };
   const browseProjectDirectory = async (path?: string) => {
     if (!path) {
       const payload = await fetch("/api/filesystem/roots").then((response) => response.json()) as { items: string[] };
@@ -467,11 +477,12 @@ function LocalWorkspace({
     if (!response.ok) { setTaskMessage(payload.detail || "项目添加失败"); return; }
     const project = payload as ProjectInfo;
     setProjects((items) => [...items.filter((item) => item.id !== project.id), project]);
-    setActiveProjectId(project.id); setExecutions([]); setSelectedExecution(undefined); setProjectPicker(false); setProjectName("");
+    setActiveProjectId(project.id); setSelectedContexts(project.context?.resources || []); setExecutions([]); setSelectedExecution(undefined); setProjectPicker(false); setProjectName("");
     await loadExecutions(project.id);
   };
   const switchProject = async (projectId: string) => {
-    setActiveProjectId(projectId); setSelectedExecution(undefined); setExecutions([]);
+    const project = projects.find((item) => item.id === projectId);
+    setActiveProjectId(projectId); setSelectedContexts(project?.context?.resources || []); setSelectedExecution(undefined); setExecutions([]);
     await loadExecutions(projectId);
   };
   const changeExecution = async (execution: ExecutionInfo, action: "start" | "cancel") => {
@@ -519,10 +530,10 @@ function LocalWorkspace({
       </section>
 
       <aside className="workspace-context">
-        <header><b>任务上下文</b><small>执行前自动整理</small></header>
+        <header><b>项目资源</b><small>自动保存并用于下一任务</small></header>
         <section className="project-context-card"><span><FolderTree size={15} />当前项目</span><strong>{activeProject?.name || "未选择"}</strong><small>{activeProject?.git_branch ? `Git · ${activeProject.git_branch}` : "本地项目目录"}</small><code>{activeProject?.path || "请添加项目"}</code></section>
-        <section><span><Database size={15} />标准数据</span><strong>{selectedContexts.filter((item) => item.kind !== "capability").length}</strong><small>已附加到下一任务</small><button onClick={openData}>查看数据中心</button></section>
-        <section><span><Boxes size={15} />能力与工具</span><strong>{selectedContexts.filter((item) => item.kind === "capability").length}</strong><small>已附加到下一任务</small><button onClick={openCapabilities}>查看能力中心</button></section>
+        <section><span><Database size={15} />标准数据</span><strong>{selectedContexts.filter((item) => item.kind !== "capability").length}</strong><small>已保存为项目默认资源</small><button onClick={openData}>查看数据中心</button></section>
+        <section><span><Boxes size={15} />能力与工具</span><strong>{selectedContexts.filter((item) => item.kind === "capability").length}</strong><small>已保存为项目默认资源</small><button onClick={openCapabilities}>查看能力中心</button></section>
         <section className="parallel-slots"><span><Workflow size={15} />并行任务 · {runningCount}</span><div><i className={runningCount > 0 ? "busy" : "ready"} /><b>{runningCount > 0 ? "执行中" : "空闲"}</b><small>{runningCount > 0 ? `${runningCount} 个任务正在运行` : "尚无运行任务"}</small></div><div><i /><b>可并行</b><small>可分配其他 CLI</small></div></section>
       </aside>
       {contextPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setContextPicker(null); }}><section className="context-picker"><header><span>{contextPicker === "data" ? <Database size={18} /> : <Boxes size={18} />}<div><b>{contextPicker === "data" ? "添加数据上下文" : "添加能力上下文"}</b><small>只保存资源摘要，不自动读取全部图像或文件</small></div></span><button onClick={() => setContextPicker(null)}><X size={15} /></button></header><label><Search size={14} /><input value={contextSearch} onChange={(event) => setContextSearch(event.target.value)} placeholder="检索名称、说明或类型" /></label><div className="context-option-list">{!contextLoading && visibleContextOptions.map((option) => { const selected = selectedContexts.some((item) => item.id === option.id); return <button className={selected ? "selected" : ""} onClick={() => toggleContext(option)} key={option.id}><i>{option.kind === "capability" ? <Boxes size={15} /> : <Database size={15} />}</i><span><b>{option.name}</b><small>{option.kind === "capability" ? `${option.type || "能力"} · ${option.invocation || "未填写调用方式"}` : option.kind === "dataset" ? "标准数据集" : "原始数据源"}</small><p>{option.summary}</p></span><em>{selected ? <Check size={14} /> : <Plus size={14} />}</em></button>; })}{contextLoading && <p className="context-picker-empty">正在整理资源上下文…</p>}{!contextLoading && visibleContextOptions.length === 0 && <p className="context-picker-empty">没有匹配的资源</p>}</div><footer><span>已选择 <b>{selectedContexts.length}</b> 项</span><button onClick={() => setContextPicker(null)}>完成</button></footer></section></div>}

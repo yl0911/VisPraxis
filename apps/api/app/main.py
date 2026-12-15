@@ -91,6 +91,10 @@ class ProjectCreate(BaseModel):
     name: str | None = None
 
 
+class ProjectContextUpdate(BaseModel):
+    context: dict[str, object] = Field(default_factory=dict)
+
+
 @app.get("/api/projects")
 def projects_catalog():
     projects = execution_store.list_projects()
@@ -103,6 +107,16 @@ def projects_catalog():
 def create_project(payload: ProjectCreate):
     try:
         return execution_store.create_project(payload.path, payload.name)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.put("/api/projects/{project_id}/context")
+def update_project_context(project_id: str, payload: ProjectContextUpdate):
+    try:
+        return execution_store.update_project_context(project_id, payload.context)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="项目不存在") from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 

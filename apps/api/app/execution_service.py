@@ -84,6 +84,9 @@ class ExecutionStore:
                     git_branch TEXT, created_at TEXT NOT NULL
                 )"""
             )
+            project_columns = {row[1] for row in connection.execute("PRAGMA table_info(projects)").fetchall()}
+            if "context_json" not in project_columns:
+                connection.execute("ALTER TABLE projects ADD COLUMN context_json TEXT NOT NULL DEFAULT '{}'")
             connection.execute(
                 """UPDATE executions SET project_id = (
                     SELECT projects.id FROM projects WHERE projects.path = executions.workspace
@@ -124,14 +127,33 @@ class ExecutionStore:
     def list_projects(self) -> list[dict[str, object]]:
         with self._connect() as connection:
             rows = connection.execute("SELECT * FROM projects ORDER BY created_at ASC").fetchall()
-        return [dict(row) for row in rows]
+        return [self._project_record(row) for row in rows]
 
     def get_project(self, project_id: str) -> dict[str, object]:
         with self._connect() as connection:
             row = connection.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not row:
             raise KeyError(project_id)
-        return dict(row)
+        return self._project_record(row)
+
+    @staticmethod
+    def _project_record(row: sqlite3.Row) -> dict[str, object]:
+        item = dict(row)
+        raw_context = item.pop("context_json", "{}")
+        try:
+            item["context"] = json.loads(str(raw_context or "{}"))
+        except json.JSONDecodeError:
+            item["context"] = {}
+        return item
+
+    def update_project_context(self, project_id: str, context: dict[str, object]) -> dict[str, object]:
+        self.get_project(project_id)
+        context_json = json.dumps(context, ensure_ascii=False)
+        if len(context_json) > 50_000:
+            raise ValueError("项目资源上下文过大")
+        with self._connect() as connection:
+            connection.execute("UPDATE projects SET context_json = ? WHERE id = ?", (context_json, project_id))
+        return self.get_project(project_id)
 
     def create(self, prompt: str, executor_id: str, workspace: str | None = None, permission_mode: str = "read_only", context: dict[str, object] | None = None, project_id: str | None = None) -> dict[str, object]:
         prompt = prompt.strip()
