@@ -517,6 +517,18 @@ p {
 .execution-lineage button i.draft { background: #d0a24d; }
 .execution-lineage button b { font-size: 8px; }
 .execution-lineage button small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 7px; }
+.version-comparison { margin-top: 8px; padding: 9px; border-top: 1px solid #e6ece8; background: #fafcfb; display: grid; gap: 7px; }
+.version-comparison header { display: flex; align-items: center; justify-content: space-between; }
+.version-comparison header b { color: #405247; font-size: 8px; }
+.version-comparison header small { color: #849087; font-size: 7px; }
+.version-comparison > div { display: flex; flex-wrap: wrap; gap: 4px; }
+.version-comparison > div span { padding: 3px 5px; border-radius: 4px; background: #eef1ef; color: #7b847e; font-size: 7px; }
+.version-comparison > div span.changed { background: #fff1d9; color: #91651e; }
+.version-comparison p { color: #727d75; font-size: 7px; line-height: 1.5; }
+.version-comparison footer { display: flex; flex-wrap: wrap; gap: 4px; }
+.version-comparison footer em { padding: 3px 5px; border-radius: 4px; font-size: 7px; font-style: normal; }
+.version-comparison footer em.added { background: #e5f3e9; color: #32704e; }
+.version-comparison footer em.removed { background: #f8e8e8; color: #985050; }
 .parallel-slots > div { padding: 8px; border-radius: 5px; background: #f5f7f5; display: grid; grid-template-columns: 7px 1fr; gap: 3px 7px; align-items: center; }
 .parallel-slots > div i { width: 7px; height: 7px; border-radius: 50%; background: #bfc7c1; grid-row: span 2; }
 .parallel-slots > div i.ready { background: #40aa70; }

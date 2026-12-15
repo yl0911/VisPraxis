@@ -43,6 +43,21 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
     root_lineage = store.lineage(created["id"])
     assert [item["id"] for item in root_lineage] == [created["id"], duplicated["id"]]
     assert root_lineage[0]["is_current"] is True
+    comparison = store.comparison(duplicated["id"])
+    assert comparison is not None
+    assert comparison["parent_id"] == created["id"]
+    assert comparison["prompt_changed"] is False
+    assert comparison["resources_added"] == []
+
+    changed = store.create(
+        "调整后的任务", "codex", str(tmp_path), "workspace_write",
+        {"resources": [{"id": "dataset:geometry", "name": "geometry"}]},
+        parent_execution_id=duplicated["id"],
+    )
+    changed_comparison = store.comparison(changed["id"])
+    assert changed_comparison["prompt_changed"] is True
+    assert changed_comparison["permission_changed"] is True
+    assert changed_comparison["resources_added"][0]["name"] == "geometry"
 
 
 def test_projects_bind_and_filter_executions(tmp_path):

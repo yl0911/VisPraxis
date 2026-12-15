@@ -190,6 +190,14 @@ def execution_lineage(execution_id: str):
         raise HTTPException(status_code=404, detail="任务不存在") from error
 
 
+@app.get("/api/executions/{execution_id}/comparison")
+def execution_comparison(execution_id: str):
+    try:
+        return {"comparison": execution_store.comparison(execution_id)}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务或上一版本不存在") from error
+
+
 @app.get("/api/task-context/options")
 def task_context_options():
     sources = [

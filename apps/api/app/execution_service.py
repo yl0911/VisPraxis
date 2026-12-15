@@ -465,5 +465,49 @@ class ExecutionStore:
             })
         return chain
 
+    def comparison(self, execution_id: str) -> dict[str, object] | None:
+        current = self.get(execution_id)
+        parent_id = current.get("parent_execution_id")
+        if not parent_id:
+            return None
+        parent = self.get(str(parent_id))
+        current_result = self.result(execution_id)
+        parent_result = self.result(str(parent_id))
+
+        def resources(record: dict[str, object]) -> dict[str, dict[str, object]]:
+            context = record.get("context")
+            values = context.get("resources", []) if isinstance(context, dict) else []
+            return {
+                str(item.get("id")): item
+                for item in values
+                if isinstance(item, dict) and item.get("id")
+            }
+
+        current_resources = resources(current)
+        parent_resources = resources(parent)
+        added_ids = current_resources.keys() - parent_resources.keys()
+        removed_ids = parent_resources.keys() - current_resources.keys()
+
+        def result_summary(result: dict[str, object] | None, record: dict[str, object]) -> dict[str, object]:
+            return {
+                "status": record["status"],
+                "exit_code": result.get("exit_code") if result else None,
+                "changed_count": len(result.get("changed_by_execution") or result.get("newly_changed_files") or []) if result else 0,
+                "event_count": result.get("event_count", 0) if result else 0,
+                "final_message": result.get("final_message", "") if result else "",
+            }
+
+        return {
+            "current_id": execution_id,
+            "parent_id": parent_id,
+            "prompt_changed": current["prompt"] != parent["prompt"],
+            "executor_changed": current["executor_id"] != parent["executor_id"],
+            "permission_changed": current.get("permission_mode") != parent.get("permission_mode"),
+            "resources_added": [current_resources[item_id] for item_id in sorted(added_ids)],
+            "resources_removed": [parent_resources[item_id] for item_id in sorted(removed_ids)],
+            "parent": result_summary(parent_result, parent),
+            "current": result_summary(current_result, current),
+        }
+
 
 execution_store = ExecutionStore()

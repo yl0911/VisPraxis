@@ -133,6 +133,17 @@ interface ExecutionLineageItem {
   changed_count: number;
   is_current: boolean;
 }
+interface ExecutionComparison {
+  current_id: string;
+  parent_id: string;
+  prompt_changed: boolean;
+  executor_changed: boolean;
+  permission_changed: boolean;
+  resources_added: ContextOption[];
+  resources_removed: ContextOption[];
+  parent: { status: string; exit_code?: number | null; changed_count: number; event_count: number; final_message: string };
+  current: { status: string; exit_code?: number | null; changed_count: number; event_count: number; final_message: string };
+}
 
 function executionEventText(event: unknown): string {
   if (!event || typeof event !== "object") return "";
@@ -387,6 +398,7 @@ function LocalWorkspace({
   const [executionEvents, setExecutionEvents] = useState<unknown[]>([]);
   const [executionResult, setExecutionResult] = useState<ExecutionResultInfo | null>(null);
   const [executionLineage, setExecutionLineage] = useState<ExecutionLineageItem[]>([]);
+  const [executionComparison, setExecutionComparison] = useState<ExecutionComparison | null>(null);
   const [contextOptions, setContextOptions] = useState<ContextOption[]>([]);
   const [contextLoading, setContextLoading] = useState(false);
   const [selectedContexts, setSelectedContexts] = useState<ContextOption[]>([]);
@@ -428,15 +440,17 @@ function LocalWorkspace({
   }, [executions]);
   const currentExecution = executions.find((item) => item.id === selectedExecution);
   useEffect(() => {
-    if (!selectedExecution) { setExecutionEvents([]); setExecutionResult(null); setExecutionLineage([]); return; }
+    if (!selectedExecution) { setExecutionEvents([]); setExecutionResult(null); setExecutionLineage([]); setExecutionComparison(null); return; }
     const loadDetail = () => Promise.all([
       fetch(`/api/executions/${selectedExecution}/events?tail=200`).then((response) => response.ok ? response.json() : Promise.reject()),
       fetch(`/api/executions/${selectedExecution}/result`).then((response) => response.ok ? response.json() : Promise.reject()),
       fetch(`/api/executions/${selectedExecution}/lineage`).then((response) => response.ok ? response.json() : Promise.reject()),
-    ]).then(([eventsPayload, resultPayload, lineagePayload]) => {
+      fetch(`/api/executions/${selectedExecution}/comparison`).then((response) => response.ok ? response.json() : Promise.reject()),
+    ]).then(([eventsPayload, resultPayload, lineagePayload, comparisonPayload]) => {
       setExecutionEvents((eventsPayload as { items: unknown[] }).items);
       setExecutionResult((resultPayload as { result: ExecutionResultInfo | null }).result);
       setExecutionLineage((lineagePayload as { items: ExecutionLineageItem[] }).items);
+      setExecutionComparison((comparisonPayload as { comparison: ExecutionComparison | null }).comparison);
     }).catch(() => undefined);
     loadDetail();
     if (!currentExecution || !["starting", "running", "stopping"].includes(currentExecution.status)) return;
@@ -559,7 +573,7 @@ function LocalWorkspace({
         <section className="project-context-card"><span><FolderTree size={15} />当前项目</span><strong>{activeProject?.name || "未选择"}</strong><small>{activeProject?.git_branch ? `Git · ${activeProject.git_branch}` : "本地项目目录"}</small><code>{activeProject?.path || "请添加项目"}</code></section>
         <section><span><Database size={15} />标准数据</span><strong>{selectedContexts.filter((item) => item.kind !== "capability").length}</strong><small>已保存为项目默认资源</small><button onClick={openData}>查看数据中心</button></section>
         <section><span><Boxes size={15} />能力与工具</span><strong>{selectedContexts.filter((item) => item.kind === "capability").length}</strong><small>已保存为项目默认资源</small><button onClick={openCapabilities}>查看能力中心</button></section>
-        {executionLineage.length > 1 && <section className="execution-lineage"><span><GitBranch size={15} />任务迭代链 · {executionLineage.length}</span><div>{executionLineage.map((item, index) => <button className={item.is_current ? "current" : ""} onClick={() => setSelectedExecution(item.id)} key={item.id}><i className={item.status} /> <b>V{index + 1}</b><small>{item.status} · 修改 {item.changed_count} · 资源 {item.resource_count}</small></button>)}</div></section>}
+        {executionLineage.length > 1 && <section className="execution-lineage"><span><GitBranch size={15} />任务迭代链 · {executionLineage.length}</span><div>{executionLineage.map((item, index) => <button className={item.is_current ? "current" : ""} onClick={() => setSelectedExecution(item.id)} key={item.id}><i className={item.status} /> <b>V{index + 1}</b><small>{item.status} · 修改 {item.changed_count} · 资源 {item.resource_count}</small></button>)}</div>{executionComparison && <article className="version-comparison"><header><b>与上一版本对比</b><small>{executionComparison.parent.status} → {executionComparison.current.status}</small></header><div><span className={executionComparison.prompt_changed ? "changed" : ""}>提示词 {executionComparison.prompt_changed ? "已调整" : "未变化"}</span><span className={executionComparison.permission_changed ? "changed" : ""}>权限 {executionComparison.permission_changed ? "已调整" : "未变化"}</span><span className={executionComparison.executor_changed ? "changed" : ""}>执行器 {executionComparison.executor_changed ? "已调整" : "未变化"}</span></div><p>修改文件 {executionComparison.parent.changed_count} → {executionComparison.current.changed_count} · 退出码 {executionComparison.parent.exit_code ?? "-"} → {executionComparison.current.exit_code ?? "-"}</p>{(executionComparison.resources_added.length > 0 || executionComparison.resources_removed.length > 0) && <footer>{executionComparison.resources_added.map((item) => <em className="added" key={`add-${item.id}`}>+ {item.name}</em>)}{executionComparison.resources_removed.map((item) => <em className="removed" key={`remove-${item.id}`}>− {item.name}</em>)}</footer>}</article>}</section>}
         <section className="parallel-slots"><span><Workflow size={15} />并行任务 · {runningCount}</span><div><i className={runningCount > 0 ? "busy" : "ready"} /><b>{runningCount > 0 ? "执行中" : "空闲"}</b><small>{runningCount > 0 ? `${runningCount} 个任务正在运行` : "尚无运行任务"}</small></div><div><i /><b>可并行</b><small>可分配其他 CLI</small></div></section>
       </aside>
       {contextPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setContextPicker(null); }}><section className="context-picker"><header><span>{contextPicker === "data" ? <Database size={18} /> : <Boxes size={18} />}<div><b>{contextPicker === "data" ? "添加数据上下文" : "添加能力上下文"}</b><small>只保存资源摘要，不自动读取全部图像或文件</small></div></span><button onClick={() => setContextPicker(null)}><X size={15} /></button></header><label><Search size={14} /><input value={contextSearch} onChange={(event) => setContextSearch(event.target.value)} placeholder="检索名称、说明或类型" /></label><div className="context-option-list">{!contextLoading && visibleContextOptions.map((option) => { const selected = selectedContexts.some((item) => item.id === option.id); return <button className={selected ? "selected" : ""} onClick={() => toggleContext(option)} key={option.id}><i>{option.kind === "capability" ? <Boxes size={15} /> : <Database size={15} />}</i><span><b>{option.name}</b><small>{option.kind === "capability" ? `${option.type || "能力"} · ${option.invocation || "未填写调用方式"}` : option.kind === "dataset" ? "标准数据集" : "原始数据源"}</small><p>{option.summary}</p></span><em>{selected ? <Check size={14} /> : <Plus size={14} />}</em></button>; })}{contextLoading && <p className="context-picker-empty">正在整理资源上下文…</p>}{!contextLoading && visibleContextOptions.length === 0 && <p className="context-picker-empty">没有匹配的资源</p>}</div><footer><span>已选择 <b>{selectedContexts.length}</b> 项</span><button onClick={() => setContextPicker(null)}>完成</button></footer></section></div>}
