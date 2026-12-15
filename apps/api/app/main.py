@@ -81,6 +81,7 @@ class ExecutionCreate(BaseModel):
     prompt: str
     executor_id: str = "codex"
     workspace: str | None = None
+    permission_mode: str = "read_only"
 
 
 @app.get("/api/executions")
@@ -91,7 +92,7 @@ def executions_catalog():
 @app.post("/api/executions", status_code=201)
 def create_execution(payload: ExecutionCreate):
     try:
-        return execution_store.create(payload.prompt, payload.executor_id, payload.workspace)
+        return execution_store.create(payload.prompt, payload.executor_id, payload.workspace, payload.permission_mode)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -120,6 +121,14 @@ def cancel_execution(execution_id: str):
 def execution_events(execution_id: str, tail: int = Query(200, ge=1, le=1000)):
     try:
         return {"items": execution_store.events(execution_id, tail)}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+
+
+@app.get("/api/executions/{execution_id}/result")
+def execution_result(execution_id: str):
+    try:
+        return {"result": execution_store.result(execution_id)}
     except KeyError as error:
         raise HTTPException(status_code=404, detail="任务不存在") from error
 

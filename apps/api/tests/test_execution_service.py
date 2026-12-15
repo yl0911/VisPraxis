@@ -38,3 +38,41 @@ def test_execution_store_rejects_unknown_executor(tmp_path):
         assert str(error) == "未知执行器"
     else:
         raise AssertionError("unknown executor should be rejected")
+
+
+def test_execution_result_extracts_final_agent_message(tmp_path):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    created = store.create("summarize", "codex", str(tmp_path))
+    log_path = tmp_path / "executions" / created["id"] / "events.jsonl"
+    log_path.write_text(
+        '{"type":"thread.started"}\n'
+        '{"type":"item.completed","item":{"type":"agent_message","text":"任务完成"}}\n',
+        encoding="utf-8",
+    )
+    with store._connect() as connection:
+        connection.execute(
+            "UPDATE executions SET status = 'completed', finished_at = ?, exit_code = 0 WHERE id = ?",
+            (execution_service._now(), created["id"]),
+        )
+
+    result = store.result(created["id"])
+
+    assert result is not None
+    assert result["final_message"] == "任务完成"
+    assert result["event_count"] == 2
+    assert result["changed_by_execution"] == []
+
+
+def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    monkeypatch.setattr(execution_service.shutil, "which", lambda command: f"C:/tools/{command}.exe")
+
+    readonly = store.create("inspect", "codex", str(tmp_path))
+    writable = store.create("edit", "codex", str(tmp_path), "workspace_write")
+
+    assert readonly["permission_mode"] == "read_only"
+    assert "read-only" in store._command(readonly)
+    assert "--approve-for-me" not in store._command(readonly)
+    assert writable["permission_mode"] == "workspace_write"
+    assert "workspace-write" in store._command(writable)
+    assert "--approve-for-me" in store._command(writable)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import shutil
 import sqlite3
@@ -70,17 +71,22 @@ class ExecutionStore:
                     exit_code INTEGER, log_path TEXT NOT NULL, error TEXT
                 )"""
             )
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(executions)").fetchall()}
+            if "permission_mode" not in columns:
+                connection.execute("ALTER TABLE executions ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'read_only'")
             connection.execute(
                 "UPDATE executions SET status = 'interrupted', finished_at = ? WHERE status IN ('starting', 'running', 'stopping')",
                 (_now(),),
             )
 
-    def create(self, prompt: str, executor_id: str, workspace: str | None = None) -> dict[str, object]:
+    def create(self, prompt: str, executor_id: str, workspace: str | None = None, permission_mode: str = "read_only") -> dict[str, object]:
         prompt = prompt.strip()
         if not prompt:
             raise ValueError("任务描述不能为空")
         if executor_id not in EXECUTOR_BY_ID:
             raise ValueError("未知执行器")
+        if permission_mode not in {"read_only", "workspace_write"}:
+            raise ValueError("未知权限模式")
         root = Path(workspace).expanduser().resolve() if workspace else Path(__file__).parents[3].resolve()
         if not root.is_dir():
             raise ValueError("工作目录不存在")
@@ -91,8 +97,8 @@ class ExecutionStore:
         title = prompt.splitlines()[0][:80]
         with self._connect() as connection:
             connection.execute(
-                "INSERT INTO executions (id,title,prompt,executor_id,workspace,status,created_at,log_path) VALUES (?,?,?,?,?,?,?,?)",
-                (execution_id, title, prompt, executor_id, str(root), "draft", created_at, str(log_path)),
+                "INSERT INTO executions (id,title,prompt,executor_id,workspace,status,created_at,log_path,permission_mode) VALUES (?,?,?,?,?,?,?,?,?)",
+                (execution_id, title, prompt, executor_id, str(root), "draft", created_at, str(log_path), permission_mode),
             )
         return self.get(execution_id)
 
@@ -114,10 +120,14 @@ class ExecutionStore:
         if not executable:
             raise ValueError(f"{definition.name} 当前不可用")
         prompt, workspace = str(record["prompt"]), str(record["workspace"])
+        permission_mode = str(record.get("permission_mode") or "read_only")
         if definition.id == "codex":
-            return [executable, "exec", "--json", "--color", "never", "--sandbox", "workspace-write", "--approve-for-me", "-C", workspace, prompt]
+            command = [executable, "exec", "--json", "--color", "never", "--sandbox", "read-only" if permission_mode == "read_only" else "workspace-write"]
+            if permission_mode == "workspace_write":
+                command.append("--approve-for-me")
+            return [*command, "-C", workspace, prompt]
         if definition.id == "claude":
-            return [executable, "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "default", prompt]
+            return [executable, "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan" if permission_mode == "read_only" else "default", prompt]
         raise ValueError(f"{definition.name} 尚未配置启动协议")
 
     def start(self, execution_id: str) -> dict[str, object]:
@@ -125,6 +135,7 @@ class ExecutionStore:
         if record["status"] != "draft":
             raise ValueError("只有任务草稿可以启动")
         command = self._command(record)
+        self._write_workspace_snapshot(record, "before.json")
         with self._connect() as connection:
             connection.execute("UPDATE executions SET status = 'starting', started_at = ?, error = NULL WHERE id = ?", (_now(), execution_id))
         try:
@@ -154,8 +165,10 @@ class ExecutionStore:
             current = self.get(execution_id)
             status = "cancelled" if current["status"] == "stopping" else ("completed" if exit_code == 0 else "failed")
             self._finish(execution_id, status, exit_code, None if exit_code == 0 else f"执行器退出码 {exit_code}")
+            self._write_result(execution_id)
         except Exception as error:
             self._finish(execution_id, "failed", None, str(error))
+            self._write_result(execution_id)
         finally:
             with self._lock:
                 self._processes.pop(execution_id, None)
@@ -193,6 +206,106 @@ class ExecutionStore:
             except json.JSONDecodeError:
                 events.append({"type": "output", "text": line})
         return events
+
+    def _git_output(self, workspace: str, arguments: list[str]) -> str:
+        if not (Path(workspace) / ".git").exists():
+            return ""
+        try:
+            result = subprocess.run(
+                ["git", "-C", workspace, *arguments], capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=15, check=False,
+            )
+            return result.stdout.rstrip()
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def _write_workspace_snapshot(self, record: dict[str, object], filename: str) -> dict[str, object]:
+        workspace = str(record["workspace"])
+        git_status = self._git_output(workspace, ["status", "--short"])
+        changed_files = []
+        for line in git_status.splitlines():
+            path = line[3:].strip() if len(line) > 3 else ""
+            if " -> " in path:
+                path = path.split(" -> ", 1)[1]
+            if path:
+                changed_files.append(path)
+        snapshot = {
+            "captured_at": _now(),
+            "workspace": workspace,
+            "git_status": git_status,
+            "changed_files": changed_files,
+            "file_hashes": {
+                path: hashlib.sha256((Path(workspace) / path).read_bytes()).hexdigest()
+                for path in changed_files
+                if (Path(workspace) / path).is_file()
+            },
+            "diff_stat": self._git_output(workspace, ["diff", "--stat"]),
+        }
+        path = Path(str(record["log_path"])).parent / filename
+        path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        return snapshot
+
+    @staticmethod
+    def _event_text(event: object) -> str:
+        if not isinstance(event, dict):
+            return ""
+        if isinstance(event.get("result"), str):
+            return str(event["result"])
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") in {"agent_message", "assistant_message"}:
+            return str(item.get("text") or item.get("content") or "")
+        message = event.get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, list):
+                texts = [str(block.get("text")) for block in content if isinstance(block, dict) and block.get("type") == "text" and block.get("text")]
+                return "\n".join(texts)
+        if event.get("type") == "output" and isinstance(event.get("text"), str):
+            return str(event["text"])
+        return ""
+
+    def _write_result(self, execution_id: str) -> dict[str, object]:
+        record = self.get(execution_id)
+        before_path = Path(str(record["log_path"])).parent / "before.json"
+        before = json.loads(before_path.read_text(encoding="utf-8")) if before_path.exists() else {}
+        after = self._write_workspace_snapshot(record, "after.json")
+        events = self.events(execution_id, 1000)
+        messages = [text for event in events if (text := self._event_text(event))]
+        before_files = set(before.get("changed_files") or [])
+        after_files = set(after.get("changed_files") or [])
+        before_hashes = before.get("file_hashes") or {}
+        after_hashes = after.get("file_hashes") or {}
+        changed_by_execution = sorted(
+            path for path in before_files | after_files
+            if before_hashes.get(path) != after_hashes.get(path)
+        )
+        result = {
+            "execution_id": execution_id,
+            "status": record["status"],
+            "exit_code": record["exit_code"],
+            "final_message": messages[-1] if messages else "",
+            "event_count": len(events),
+            "changed_files": sorted(after_files),
+            "newly_changed_files": sorted(after_files - before_files),
+            "changed_by_execution": changed_by_execution,
+            "diff_stat": after.get("diff_stat", ""),
+            "before": before,
+            "after": after,
+            "finished_at": record["finished_at"],
+            "error": record["error"],
+        }
+        result_path = Path(str(record["log_path"])).parent / "result.json"
+        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        return result
+
+    def result(self, execution_id: str) -> dict[str, object] | None:
+        record = self.get(execution_id)
+        result_path = Path(str(record["log_path"])).parent / "result.json"
+        if result_path.exists():
+            return json.loads(result_path.read_text(encoding="utf-8"))
+        if record["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+            return self._write_result(execution_id)
+        return None
 
 
 execution_store = ExecutionStore()
