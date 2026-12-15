@@ -74,12 +74,14 @@ class ExecutionStore:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(executions)").fetchall()}
             if "permission_mode" not in columns:
                 connection.execute("ALTER TABLE executions ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'read_only'")
+            if "context_json" not in columns:
+                connection.execute("ALTER TABLE executions ADD COLUMN context_json TEXT NOT NULL DEFAULT '{}'")
             connection.execute(
                 "UPDATE executions SET status = 'interrupted', finished_at = ? WHERE status IN ('starting', 'running', 'stopping')",
                 (_now(),),
             )
 
-    def create(self, prompt: str, executor_id: str, workspace: str | None = None, permission_mode: str = "read_only") -> dict[str, object]:
+    def create(self, prompt: str, executor_id: str, workspace: str | None = None, permission_mode: str = "read_only", context: dict[str, object] | None = None) -> dict[str, object]:
         prompt = prompt.strip()
         if not prompt:
             raise ValueError("任务描述不能为空")
@@ -95,24 +97,37 @@ class ExecutionStore:
         log_path = self.log_root / execution_id / "events.jsonl"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         title = prompt.splitlines()[0][:80]
+        context_json = json.dumps(context or {}, ensure_ascii=False)
+        if len(context_json) > 50_000:
+            raise ValueError("任务上下文过大")
         with self._connect() as connection:
             connection.execute(
-                "INSERT INTO executions (id,title,prompt,executor_id,workspace,status,created_at,log_path,permission_mode) VALUES (?,?,?,?,?,?,?,?,?)",
-                (execution_id, title, prompt, executor_id, str(root), "draft", created_at, str(log_path), permission_mode),
+                "INSERT INTO executions (id,title,prompt,executor_id,workspace,status,created_at,log_path,permission_mode,context_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (execution_id, title, prompt, executor_id, str(root), "draft", created_at, str(log_path), permission_mode, context_json),
             )
         return self.get(execution_id)
+
+    @staticmethod
+    def _record(row: sqlite3.Row) -> dict[str, object]:
+        item = dict(row)
+        raw_context = item.pop("context_json", "{}")
+        try:
+            item["context"] = json.loads(str(raw_context or "{}"))
+        except json.JSONDecodeError:
+            item["context"] = {}
+        return item
 
     def list(self, limit: int = 50) -> list[dict[str, object]]:
         with self._connect() as connection:
             rows = connection.execute("SELECT * FROM executions ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
-        return [dict(row) for row in rows]
+        return [self._record(row) for row in rows]
 
     def get(self, execution_id: str) -> dict[str, object]:
         with self._connect() as connection:
             row = connection.execute("SELECT * FROM executions WHERE id = ?", (execution_id,)).fetchone()
         if not row:
             raise KeyError(execution_id)
-        return dict(row)
+        return self._record(row)
 
     def _command(self, record: dict[str, object]) -> list[str]:
         definition = EXECUTOR_BY_ID[str(record["executor_id"])]
@@ -120,6 +135,14 @@ class ExecutionStore:
         if not executable:
             raise ValueError(f"{definition.name} 当前不可用")
         prompt, workspace = str(record["prompt"]), str(record["workspace"])
+        context = record.get("context")
+        if isinstance(context, dict) and context:
+            prompt = (
+                "以下是 VisPraxis 为本次任务生成的只读资源上下文快照。"
+                "它只用于定位资源，不代表必须读取全部内容。\n"
+                f"<vispraxis_context>\n{json.dumps(context, ensure_ascii=False, indent=2)}\n</vispraxis_context>\n\n"
+                f"用户任务：\n{prompt}"
+            )
         permission_mode = str(record.get("permission_mode") or "read_only")
         if definition.id == "codex":
             command = [executable, "exec", "--json", "--color", "never", "--sandbox", "read-only" if permission_mode == "read_only" else "workspace-write"]

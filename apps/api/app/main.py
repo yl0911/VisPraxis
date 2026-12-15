@@ -57,7 +57,7 @@ from .models import (
 from .repository import Repository, create_repository
 from .scanner import scan_local_source
 from .execution_service import detect_executors, execution_store
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 app = FastAPI(title="VisPraxis Data Center API", version="0.2.0")
 app.add_middleware(
@@ -82,6 +82,7 @@ class ExecutionCreate(BaseModel):
     executor_id: str = "codex"
     workspace: str | None = None
     permission_mode: str = "read_only"
+    context: dict[str, object] = Field(default_factory=dict)
 
 
 @app.get("/api/executions")
@@ -92,7 +93,7 @@ def executions_catalog():
 @app.post("/api/executions", status_code=201)
 def create_execution(payload: ExecutionCreate):
     try:
-        return execution_store.create(payload.prompt, payload.executor_id, payload.workspace, payload.permission_mode)
+        return execution_store.create(payload.prompt, payload.executor_id, payload.workspace, payload.permission_mode, payload.context)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -131,6 +132,50 @@ def execution_result(execution_id: str):
         return {"result": execution_store.result(execution_id)}
     except KeyError as error:
         raise HTTPException(status_code=404, detail="任务不存在") from error
+
+
+@app.get("/api/task-context/options")
+def task_context_options():
+    sources = [
+        {
+            "id": source.id,
+            "kind": "source",
+            "name": source.name,
+            "summary": source.description or source.endpoint,
+            "path": source.endpoint,
+            "count": source.image_count or source.asset_count,
+            "status": source.status.value,
+        }
+        for source in repository.list_sources()
+    ]
+    hierarchy = storage_hierarchy()
+    datasets = [
+        {
+            "id": f"dataset:{category['name']}",
+            "kind": "dataset",
+            "name": category["name"],
+            "summary": f"{len(category['branches'])} 个分支 · {category['count']} 个标准数据组",
+            "count": category["count"],
+            "branches": [branch["name"] for branch in category["branches"]],
+        }
+        for category in hierarchy["categories"]
+    ]
+    capabilities = [
+        {
+            "id": item.get("id"),
+            "kind": "capability",
+            "name": item.get("name"),
+            "summary": item.get("summary") or item.get("project_summary") or "",
+            "type": item.get("type"),
+            "invocation": item.get("invocation"),
+            "runtime": item.get("runtime"),
+            "entrypoints": item.get("entrypoints") or [],
+            "source_location": item.get("source_location"),
+        }
+        for item in list_capabilities()
+        if item.get("status") == "published"
+    ]
+    return {"sources": sources, "datasets": datasets, "capabilities": capabilities}
 
 
 def _invalidate_managed_storage_cache() -> None:

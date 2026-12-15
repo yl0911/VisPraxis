@@ -68,7 +68,10 @@ def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):
     monkeypatch.setattr(execution_service.shutil, "which", lambda command: f"C:/tools/{command}.exe")
 
     readonly = store.create("inspect", "codex", str(tmp_path))
-    writable = store.create("edit", "codex", str(tmp_path), "workspace_write")
+    writable = store.create(
+        "edit", "codex", str(tmp_path), "workspace_write",
+        {"resources": [{"id": "dataset:geometry", "kind": "dataset", "name": "geometry"}]},
+    )
 
     assert readonly["permission_mode"] == "read_only"
     assert "read-only" in store._command(readonly)
@@ -76,3 +79,5 @@ def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):
     assert writable["permission_mode"] == "workspace_write"
     assert "workspace-write" in store._command(writable)
     assert "--approve-for-me" in store._command(writable)
+    assert writable["context"]["resources"][0]["name"] == "geometry"
+    assert "<vispraxis_context>" in store._command(writable)[-1]

@@ -84,6 +84,21 @@ interface ExecutionInfo {
   created_at: string;
   error?: string | null;
   permission_mode: "read_only" | "workspace_write";
+  context?: { resources?: ContextOption[] };
+}
+interface ContextOption {
+  id: string;
+  kind: "source" | "dataset" | "capability";
+  name: string;
+  summary: string;
+  count?: number;
+  path?: string;
+  type?: string;
+  invocation?: string;
+  runtime?: string;
+  entrypoints?: string[];
+  source_location?: string;
+  branches?: string[];
 }
 interface ExecutionResultInfo {
   status: string;
@@ -349,6 +364,11 @@ function LocalWorkspace({
   const [taskMessage, setTaskMessage] = useState("");
   const [executionEvents, setExecutionEvents] = useState<unknown[]>([]);
   const [executionResult, setExecutionResult] = useState<ExecutionResultInfo | null>(null);
+  const [contextOptions, setContextOptions] = useState<ContextOption[]>([]);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [selectedContexts, setSelectedContexts] = useState<ContextOption[]>([]);
+  const [contextPicker, setContextPicker] = useState<"data" | "capability" | null>(null);
+  const [contextSearch, setContextSearch] = useState("");
   const loadExecutions = () => fetch("/api/executions")
     .then((response) => response.ok ? response.json() : Promise.reject())
     .then((payload: { items: ExecutionInfo[] }) => {
@@ -390,12 +410,26 @@ function LocalWorkspace({
     const value = prompt.trim();
     if (!value) return;
     setTaskMessage("正在保存任务草稿...");
-    const response = await fetch("/api/executions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: value, executor_id: activeExecutor, permission_mode: permissionMode }) });
+    const response = await fetch("/api/executions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: value, executor_id: activeExecutor, permission_mode: permissionMode, context: { resources: selectedContexts } }) });
     if (!response.ok) { setTaskMessage("任务草稿保存失败"); return; }
     const created = await response.json() as ExecutionInfo;
     setPrompt(""); setSelectedExecution(created.id); setTaskMessage("任务草稿已保存到本机");
     await loadExecutions();
   };
+  const openContextPicker = async (kind: "data" | "capability") => {
+    setContextPicker(kind); setContextSearch("");
+    if (contextOptions.length) return;
+    setContextLoading(true);
+    try {
+      const response = await fetch("/api/task-context/options");
+      if (!response.ok) { setTaskMessage("资源上下文读取失败"); return; }
+      const payload = await response.json() as { sources: ContextOption[]; datasets: ContextOption[]; capabilities: ContextOption[] };
+      setContextOptions([...payload.datasets, ...payload.sources, ...payload.capabilities]);
+    } finally {
+      setContextLoading(false);
+    }
+  };
+  const toggleContext = (option: ContextOption) => setSelectedContexts((items) => items.some((item) => item.id === option.id) ? items.filter((item) => item.id !== option.id) : [...items, option]);
   const changeExecution = async (execution: ExecutionInfo, action: "start" | "cancel") => {
     setTaskMessage(action === "start" ? "正在启动执行器..." : "正在停止任务...");
     const response = await fetch(`/api/executions/${execution.id}/${action}`, { method: "POST" });
@@ -404,6 +438,7 @@ function LocalWorkspace({
     await loadExecutions();
   };
   const runningCount = executions.filter((item) => ["starting", "running", "stopping"].includes(item.status)).length;
+  const visibleContextOptions = contextOptions.filter((option) => (contextPicker === "capability" ? option.kind === "capability" : option.kind !== "capability") && (!contextSearch || `${option.name} ${option.summary} ${option.type || ""}`.toLowerCase().includes(contextSearch.toLowerCase())));
   return (
     <div className="agent-workspace">
       <aside className="agent-rail">
@@ -425,23 +460,25 @@ function LocalWorkspace({
           <h2>今天要处理什么？</h2>
           <p>可以直接描述业务问题，也可以先从标准数据或已登记能力中选择上下文。不同任务可交给不同 CLI 并行执行。</p>
           <div className="context-shortcuts">
-            <button onClick={openData}><Database size={17} /><span><b>从数据开始</b><small>{data.sources.length} 个来源 · {data.images.length} 个索引样本</small></span><ArrowRight size={14} /></button>
-            <button onClick={openCapabilities}><Boxes size={17} /><span><b>选择已有能力</b><small>脚本、模型、服务与执行器</small></span><ArrowRight size={14} /></button>
+            <button onClick={() => openContextPicker("data")}><Database size={17} /><span><b>从数据开始</b><small>{data.sources.length} 个来源 · {data.images.length} 个索引样本</small></span><Plus size={14} /></button>
+            <button onClick={() => openContextPicker("capability")}><Boxes size={17} /><span><b>选择已有能力</b><small>脚本、模型、服务与执行器</small></span><Plus size={14} /></button>
           </div>
         </div>}
-        {currentExecution && <div className="chat-drafts"><article><span>你</span><p>{currentExecution.prompt}</p><small>{currentExecution.workspace}</small></article><div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿已准备" : `任务状态：${currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span>{currentExecution.status === "draft" && <button onClick={() => changeExecution(currentExecution, "start")}><Play size={12} />运行</button>}</div>{executionEvents.map((event, index) => { const text = executionEventText(event); return text ? <article className="agent-event" key={index}><span><Bot size={12} /></span><p>{text}</p></article> : null; })}{executionResult && <section className={`execution-result ${executionResult.status}`}><header><span><FileCheck2 size={15} /><b>执行结果</b></span><em>{executionResult.status}</em></header>{executionResult.final_message && <p>{executionResult.final_message}</p>}<div><span><small>事件</small><b>{executionResult.event_count}</b></span><span><small>本次修改</small><b>{executionResult.changed_by_execution?.length ?? executionResult.newly_changed_files.length}</b></span><span><small>退出码</small><b>{executionResult.exit_code ?? "-"}</b></span></div>{(executionResult.changed_by_execution || executionResult.newly_changed_files).length > 0 && <ul>{(executionResult.changed_by_execution || executionResult.newly_changed_files).map((file) => <li key={file}>{file}</li>)}</ul>}</section>}</div>}
+        {currentExecution && <div className="chat-drafts"><article><span>你</span><p>{currentExecution.prompt}</p><small>{currentExecution.workspace}</small></article>{currentExecution.context?.resources && currentExecution.context.resources.length > 0 && <div className="execution-context-row">{currentExecution.context.resources.map((resource) => <span key={resource.id}>{resource.kind === "capability" ? <Boxes size={11} /> : <Database size={11} />}{resource.name}</span>)}</div>}<div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿已准备" : `任务状态：${currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span>{currentExecution.status === "draft" && <button onClick={() => changeExecution(currentExecution, "start")}><Play size={12} />运行</button>}</div>{executionEvents.map((event, index) => { const text = executionEventText(event); return text ? <article className="agent-event" key={index}><span><Bot size={12} /></span><p>{text}</p></article> : null; })}{executionResult && <section className={`execution-result ${executionResult.status}`}><header><span><FileCheck2 size={15} /><b>执行结果</b></span><em>{executionResult.status}</em></header>{executionResult.final_message && <p>{executionResult.final_message}</p>}<div><span><small>事件</small><b>{executionResult.event_count}</b></span><span><small>本次修改</small><b>{executionResult.changed_by_execution?.length ?? executionResult.newly_changed_files.length}</b></span><span><small>退出码</small><b>{executionResult.exit_code ?? "-"}</b></span></div>{(executionResult.changed_by_execution || executionResult.newly_changed_files).length > 0 && <ul>{(executionResult.changed_by_execution || executionResult.newly_changed_files).map((file) => <li key={file}>{file}</li>)}</ul>}</section>}</div>}
         <footer className="chat-composer">
+          {selectedContexts.length > 0 && <div className="composer-contexts">{selectedContexts.map((context) => <span key={context.id}>{context.kind === "capability" ? <Boxes size={10} /> : <Database size={10} />}{context.name}<button onClick={() => toggleContext(context)}><X size={9} /></button></span>)}</div>}
           <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submitDraft(); } }} placeholder="描述任务，例如：分析 geometry 最新版本失败样本，并判断优先调参、扩展纯算模块还是准备训练数据……" />
-          <div><span><button onClick={openData}><Database size={14} />数据</button><button onClick={openCapabilities}><Boxes size={14} />能力</button><select value={permissionMode} onChange={(event) => setPermissionMode(event.target.value as "read_only" | "workspace_write")}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></span><small>{taskMessage || executors.find((item) => item.id === activeExecutor)?.name || "未检测到 CLI"}</small><button className="send-task" disabled={!prompt.trim()} onClick={submitDraft}><Send size={15} /></button></div>
+          <div><span><button onClick={() => openContextPicker("data")}><Database size={14} />数据</button><button onClick={() => openContextPicker("capability")}><Boxes size={14} />能力</button><select value={permissionMode} onChange={(event) => setPermissionMode(event.target.value as "read_only" | "workspace_write")}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></span><small>{taskMessage || executors.find((item) => item.id === activeExecutor)?.name || "未检测到 CLI"}</small><button className="send-task" disabled={!prompt.trim()} onClick={submitDraft}><Send size={15} /></button></div>
         </footer>
       </section>
 
       <aside className="workspace-context">
         <header><b>任务上下文</b><small>执行前自动整理</small></header>
-        <section><span><Database size={15} />标准数据</span><strong>{data.images.length}</strong><small>当前可索引样本</small><button onClick={openData}>查看数据中心</button></section>
-        <section><span><Boxes size={15} />能力与工具</span><strong>{executors.filter((item) => item.available).length}</strong><small>本机可用 CLI 执行器</small><button onClick={openCapabilities}>查看能力中心</button></section>
+        <section><span><Database size={15} />标准数据</span><strong>{selectedContexts.filter((item) => item.kind !== "capability").length}</strong><small>已附加到下一任务</small><button onClick={openData}>查看数据中心</button></section>
+        <section><span><Boxes size={15} />能力与工具</span><strong>{selectedContexts.filter((item) => item.kind === "capability").length}</strong><small>已附加到下一任务</small><button onClick={openCapabilities}>查看能力中心</button></section>
         <section className="parallel-slots"><span><Workflow size={15} />并行任务 · {runningCount}</span><div><i className={runningCount > 0 ? "busy" : "ready"} /><b>{runningCount > 0 ? "执行中" : "空闲"}</b><small>{runningCount > 0 ? `${runningCount} 个任务正在运行` : "尚无运行任务"}</small></div><div><i /><b>可并行</b><small>可分配其他 CLI</small></div></section>
       </aside>
+      {contextPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setContextPicker(null); }}><section className="context-picker"><header><span>{contextPicker === "data" ? <Database size={18} /> : <Boxes size={18} />}<div><b>{contextPicker === "data" ? "添加数据上下文" : "添加能力上下文"}</b><small>只保存资源摘要，不自动读取全部图像或文件</small></div></span><button onClick={() => setContextPicker(null)}><X size={15} /></button></header><label><Search size={14} /><input value={contextSearch} onChange={(event) => setContextSearch(event.target.value)} placeholder="检索名称、说明或类型" /></label><div className="context-option-list">{!contextLoading && visibleContextOptions.map((option) => { const selected = selectedContexts.some((item) => item.id === option.id); return <button className={selected ? "selected" : ""} onClick={() => toggleContext(option)} key={option.id}><i>{option.kind === "capability" ? <Boxes size={15} /> : <Database size={15} />}</i><span><b>{option.name}</b><small>{option.kind === "capability" ? `${option.type || "能力"} · ${option.invocation || "未填写调用方式"}` : option.kind === "dataset" ? "标准数据集" : "原始数据源"}</small><p>{option.summary}</p></span><em>{selected ? <Check size={14} /> : <Plus size={14} />}</em></button>; })}{contextLoading && <p className="context-picker-empty">正在整理资源上下文…</p>}{!contextLoading && visibleContextOptions.length === 0 && <p className="context-picker-empty">没有匹配的资源</p>}</div><footer><span>已选择 <b>{selectedContexts.length}</b> 项</span><button onClick={() => setContextPicker(null)}>完成</button></footer></section></div>}
     </div>
   );
 }
