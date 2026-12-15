@@ -29,6 +29,7 @@ import {
   Link,
   List,
   LockKeyhole,
+  MonitorCog,
   PackageCheck,
   PanelLeftClose,
   Play,
@@ -70,20 +71,19 @@ const taskNames = {
   analysis: "分析",
 };
 const nav = [
-  ["overview", "数据总览", LayoutDashboard],
+  ["overview", "本机工作台", LayoutDashboard],
   ["preprocess", "数据中心", ImageIcon],
-  ["solutions", "策略中心", TestTube2],
   ["models", "能力中心", Boxes],
 ] as const;
 const subNav: Record<View, string[]> = {
-  overview: ["运行总览", "图像巡检", "数据链路", "来源分析"],
+  overview: ["工作台"],
   preprocess: ["数据管理", "数据源", "数据同步", "数据集", "标注/编辑", "工具集"],
   solutions: ["方案库", "新数据评估", "提示词", "实验记录"],
   models: ["能力列表", "接入与适配", "版本与配置", "调度记录"],
   postprocess: ["结果资产", "人工复核", "收纳规则", "导出任务"],
 };
 const viewDescriptions: Record<View, string> = {
-  overview: "平台数据、处理产出与运行状态",
+  overview: "本地项目数据与能力的一体化工作区",
   preprocess: "数据来源、标准化信息与处理资产",
   solutions: "数据处理策略与评估方案",
   models: "模型、算法、脚本、工具与服务",
@@ -224,6 +224,10 @@ export function App() {
             <h1>{settingsOpen ? "系统设置" : current[1]}</h1>
             <p>{settingsOpen ? "平台存储、AI 接入与运行参数" : viewDescriptions[view]}</p>
           </div>
+          {!settingsOpen && <div className="desktop-runtime">
+            <span><i />本地服务已连接</span>
+            <b><MonitorCog size={15} />此电脑</b>
+          </div>}
         </header>
         {!settingsOpen && <nav className="subnav">
           {subNav[view].map((label, i) => (
@@ -238,29 +242,11 @@ export function App() {
         </nav>}
         {settingsOpen ? <SystemSettings /> : <>
         {view === "overview" &&
-          (subPage === 1 ? (
-            <Preprocess
-              images={images}
-              selected={selected}
-              filter={filter}
-              search={search}
-              setFilter={setFilter}
-              setSearch={setSearch}
-              select={setSelectedId}
-              review={review}
-            />
-          ) : subPage === 0 ? (
-            <Overview
-              data={data}
-              go={(v) => {
-                setView(v);
-                setSubPage(v === "preprocess" ? 1 : 0);
-              }}
-              openImages={() => setSubPage(1)}
-            />
-          ) : (
-            <Reserved title={subNav[view][subPage]} />
-          ))}
+          <LocalWorkspace
+            data={data}
+            openData={() => { setView("preprocess"); setSubPage(0); }}
+            openCapabilities={() => { setView("models"); setSubPage(0); }}
+          />}
         {view === "preprocess" && <ImageDataCenter page={subPage} />}
         {view === "solutions" &&
           (subPage < 2 ? (
@@ -291,6 +277,65 @@ export function App() {
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+function LocalWorkspace({
+  data,
+  openData,
+  openCapabilities,
+}: {
+  data: Payload;
+  openData: () => void;
+  openCapabilities: () => void;
+}) {
+  return (
+    <div className="local-workspace">
+      <section className="local-intro">
+        <div>
+          <span className="local-kicker"><HardDrive size={14} />LOCAL FIRST</span>
+          <h2>先把数据和能力看清楚，<br />再决定下一步做什么。</h2>
+          <p>VisPraxis 当前只整理本机视觉数据与可复用能力。问题、决策、Agent 执行和结果留痕将在这两个事实中心之上建立。</p>
+        </div>
+        <div className="local-facts">
+          <article><small>本机数据来源</small><strong>{data.sources.length}</strong><span>已登记并可追踪</span></article>
+          <article><small>当前索引样本</small><strong>{data.images.length}</strong><span>可浏览、标注与比较</span></article>
+          <article><small>待人工确认</small><strong>{data.summary.needsReview}</strong><span>不会自动覆盖结论</span></article>
+        </div>
+      </section>
+
+      <section className="center-launchers">
+        <button className="center-launch data-launch" onClick={openData}>
+          <span className="center-icon"><Database size={25} /></span>
+          <small>01 · 事实资产</small>
+          <h3>数据中心</h3>
+          <p>统一查看数据源、标准数据集、图像、XML 标注和版本关系，让目录重新具备业务含义。</p>
+          <div><span>{data.sources.length} 个来源</span><span>{data.images.length} 个索引样本</span></div>
+          <b>进入数据中心 <ArrowRight size={16} /></b>
+        </button>
+        <button className="center-launch capability-launch" onClick={openCapabilities}>
+          <span className="center-icon"><Boxes size={25} /></span>
+          <small>02 · 可复用能力</small>
+          <h3>能力中心</h3>
+          <p>集中登记脚本、模型、服务和 Agent 执行器，避免不同项目反复寻找工具、重建环境。</p>
+          <div><span>能力卡片</span><span>接入与适配</span></div>
+          <b>进入能力中心 <ArrowRight size={16} /></b>
+        </button>
+      </section>
+
+      <section className="core-next">
+        <header><span><WandSparkles size={16} />下一阶段核心</span><b>暂不扩展通用平台功能</b></header>
+        <div>
+          <article><i>1</i><span><b>发现问题</b><small>用数据变化、失败样本和业务告警形成证据。</small></span></article>
+          <ArrowRight size={18} />
+          <article><i>2</i><span><b>辅助决策</b><small>对比历史方案，生成可执行建议。</small></span></article>
+          <ArrowRight size={18} />
+          <article><i>3</i><span><b>调用 Agent</b><small>把清晰任务交给现有执行器完成。</small></span></article>
+          <ArrowRight size={18} />
+          <article><i>4</i><span><b>结果留痕</b><small>保存证据、动作、验证和最终结论。</small></span></article>
+        </div>
+      </section>
     </div>
   );
 }
