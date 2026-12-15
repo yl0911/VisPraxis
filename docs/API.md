@@ -8,6 +8,34 @@ VisPraxis API 基于 FastAPI，开发环境默认监听 `http://127.0.0.1:4101`�
 
 本文档描述当前版本的接口分组和行为边界，具体字段约束以 OpenAPI 为准。
 
+## Agent 执行
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/executors` | 探测本机已登记的 CLI 执行器 |
+| `GET` | `/api/executions` | 获取本地任务草稿和历史执行记录 |
+| `POST` | `/api/executions` | 创建任务草稿，不会自动运行 |
+| `POST` | `/api/executions/{execution_id}/start` | 显式启动任务 |
+| `POST` | `/api/executions/{execution_id}/cancel` | 停止正在运行的任务 |
+| `GET` | `/api/executions/{execution_id}/events` | 获取结构化 CLI 事件 |
+| `GET` | `/api/executions/{execution_id}/result` | 获取最终回答、退出码和文件变化摘要 |
+
+创建只读任务草稿：
+
+```http
+POST /api/executions
+Content-Type: application/json
+
+{
+  "prompt": "分析最新失败样本并给出建议，不修改文件。",
+  "executor_id": "codex",
+  "workspace": "D:\\code\\project",
+  "permission_mode": "read_only"
+}
+```
+
+`permission_mode` 接受 `read_only` 和 `workspace_write`，默认为只读。服务端只允许启动已登记执行器，不接受任意 Shell 命令。任务事件写入 `events.jsonl`，完成后生成包含最终回答、任务前后文件哈希和本次真实文件变化的 `result.json`。
+
 ## 数据源
 
 | 方法 | 路径 | 说明 |

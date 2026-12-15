@@ -1,126 +1,198 @@
 # VisPraxis
 
-> AI-powered visual data management platform for dataset organization, annotation, capability integration, and automated image processing workflows.
+> Local-first visual data and agent workspace for organizing datasets, reusable capabilities, CLI tasks, and decision records.
 
-VisPraxis（视抉）是一个面向图像数据处理的管理平台。项目以数据中心和能力中心为核心，用于关联只读原始数据、建立统一的数据层级、浏览与标注图像，并集中管理模型、算法、脚本、工具和服务。
+VisPraxis（视抉）是一个面向个人视觉业务项目的本地工作台。它将分散在目录、项目和运行环境中的图像数据、XML 标注、脚本、模型、服务与 CLI Agent 组织成可以快速浏览、比较、调用和追溯的项目上下文。
 
-当前版本处于功能建设阶段，重点打通本地数据源、图像索引、VOC XML 标注和 AI 辅助能力接入。界面中仍有部分规划页面和演示数据，详见[当前完成度](#当前完成度)。
+VisPraxis 不重新实现通用 Agent。Codex CLI、Claude Code 等执行器负责完成任务；VisPraxis 负责准备数据和能力上下文、控制执行权限、呈现过程、保存结果，并逐步形成面向人的问题与决策记录。
 
-## 核心设计
+当前处于本地 App 核心验证阶段，不包含登录、云端协作和远程调度。开发界面暂时由 React 与本地 FastAPI 服务运行，后续将封装为桌面应用。
 
-- **数据源与数据集分离**：数据源负责只读接入、索引和 AI 层级分析；数据同步形成核心标准数据集，标注/编辑页面直接维护标准图像旁的同名 XML。
-- **标准数据独立存储**：数据同步按已识别的数据组整合主图、伴随图与 XML，并按“类型 / 分支 / 版本”写入受管存储。
-- **AI 辅助数据层级**：使用“类型 / 分支 / 版本”描述数据集；AI 可分析同一来源中的多套目录规范和组合规则，状态路径作为可选筛选条件。
-- **能力统一管控**：模型、算法、脚本、工具和服务都由能力中心接入、审核、发布和编辑。
-- **业务页面只做调度**：标注预处理和工具集引用已发布能力，不重复维护能力定义。
+## GitHub 简介
+
+推荐仓库描述：
+
+> Local-first visual data and agent workspace — organize datasets and capabilities, run Codex or Claude Code tasks, and preserve execution evidence and decisions.
+
+推荐 Topics：
+
+```text
+visual-data  dataset-management  annotation  agent-workspace
+codex  claude-code  fastapi  react  local-first
+```
+
+## 当前产品结构
+
+```text
+VisPraxis 本机工作台
+├── Agent 工作台
+│   ├── Codex CLI / Claude Code / 其他 CLI 探测
+│   ├── 本地任务草稿与持久化
+│   ├── 只读分析 / 允许修改权限
+│   ├── 多任务并行、停止与异常恢复
+│   ├── 结构化事件与最终回答
+│   └── 文件变化、退出状态与结果留痕
+├── 数据中心
+│   ├── 数据源接入与索引
+│   ├── AI 层级分析
+│   ├── 标准数据同步
+│   ├── 数据集与图像组浏览
+│   └── VOC XML 标注/编辑
+└── 能力中心
+    ├── GitHub / 本地目录能力分析
+    ├── 模型、算法、脚本、工具和服务卡片
+    ├── 审核、发布、编辑与分类展示
+    └── 项目工具集引用
+```
+
+## 核心原则
+
+- **本地优先**：项目代码、原始图像、标注、模型、执行记录和密钥默认留在本机。
+- **数据与执行分离**：数据中心负责事实资产，能力中心负责可复用能力，Agent 工作台按任务组合两者。
+- **执行器只是工具人**：平台不替代 Codex、Claude Code 等 CLI，只建立统一接入、权限和结果协议。
+- **先草稿、后运行**：输入任务只保存草稿，必须明确点击运行才启动 CLI。
+- **默认只读**：任务默认使用只读分析模式；只有明确选择“允许修改”才授予工作区写权限。
+- **过程可以略缩，结果必须留痕**：保存结构化事件、最终回答、退出码、任务前后文件哈希和结果摘要。
+- **不把已有改动算给 Agent**：执行前后分别采集工作区状态，通过哈希判断本次任务真正修改的文件。
+
+## Agent 工作台
+
+### 执行器发现
+
+本地服务通过 PATH 探测支持的 CLI。目前已适配：
+
+| 执行器 | 状态 | 执行协议 |
+| --- | --- | --- |
+| Codex CLI | 可用 | `codex exec --json` |
+| Claude Code | 可用 | `claude --print --output-format stream-json` |
+| DSH | 探测预留 | 尚未配置启动协议 |
+
+不同任务可以选择不同 CLI，并可并行运行。VisPraxis 不接受前端传入的任意 Shell 命令，只能启动已登记的执行器。
+
+### 权限模式
+
+- `read_only`：默认模式。Codex 使用只读沙箱，Claude Code 使用计划模式。
+- `workspace_write`：用户明确选择后启用。Codex 使用工作区写沙箱和自动审批审查，Claude Code使用默认权限模式。
+- 不提供绕过沙箱和权限检查的危险模式。
+
+### 本地任务记录
+
+任务元数据保存到 SQLite；每次执行的过程与结果单独写入本地目录：
+
+```text
+apps/api/data/
+├── runtime.db
+└── executions/
+    └── <execution-id>/
+        ├── events.jsonl
+        ├── before.json
+        ├── after.json
+        └── result.json
+```
+
+App 或服务异常退出后，仍处于启动、运行或停止状态的任务会标记为 `interrupted`，不会伪装成成功。
+
+## 数据中心
+
+### 数据组织
+
+平台通过 AI 分析或手工示例，将不同来源整理为：
+
+```text
+类型 / 分支 / 版本 / [状态]
+```
+
+- 类型：数据集或业务大类。
+- 分支：具体 question、任务、场景或文件模块。
+- 版本：通常为日期，也支持 `unknown`。
+- 状态：如 `train`、`test`、`solved`、`unsolved`、`failed`。
+
+来源根目录只是分析边界，不会机械地成为更高一级类型。AI 只接收受限的目录树和文件名样本，不发送全部图像及 XML 内容。
+
+### 图像组
+
+浏览与同步以主图为核心，支持：
+
+- 单张主图；
+- 主图与 `_icon`、`_bg`、数字后缀等伴随图；
+- 跨 `images`、`imgs`、`icon`、`bg`、`xml`、`annotations`、`labels` 目录关联；
+- 主图、关联小图和 Pascal VOC XML 组成的标准数据组。
+
+数据同步默认增量且不覆盖；只有选中单个“类型 / 分支 / 版本”后才允许覆盖更新。来源保持不变，标准数据写入受管目录。
+
+## 能力中心
+
+能力中心统一管理：
+
+- 模型；
+- 算法；
+- 脚本；
+- 工具；
+- 服务；
+- 后续加入的 Agent 执行器和模型训练方案。
+
+GitHub 仓库或本地目录接入时，分析优先读取启动文件、CLI、包入口、服务入口和关键依赖，不会把所有说明文档机械拆成独立能力。能力经过未审核、已发布、已停用和已删除状态流转后，可被项目工具集引用。
 
 ## 当前完成度
 
-| 模块 | 状态 | 当前能力 |
+| 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| 数据总览 | 演示 | 页面框架与演示指标，尚未完全接入真实统计 |
-| 数据管理 | 可用 | 分别登记数据源连接与核心标准数据集，展示来源状态、标准类型、分支、版本和数据组统计 |
-| 本地目录同步 | 可用 | 递归扫描图片与 XML，支持同目录及跨 images/icon/bg/xml 等目录建立数据组关系 |
-| OSS / MinIO / Redis / MongoDB 数据源 | 部分实现 | 可保存连接配置；真实连接、同步和图像代理适配器尚未启用 |
-| 数据源 | 可用 | 浏览单个已索引来源；类型、分支、版本和状态筛选；按分支、版本分块预览 |
-| 数据集 | 可用 | 浏览全部核心标准数据；类型、分支、版本筛选；原图、数据组、标注三种展示策略；动态分块预览与缓存加速 |
-| 数据层级配置 | 可用 | AI 或手工示例识别类型、分支、版本；以所选数据源根目录为边界；支持多套规范和多个状态路径 |
-| 标注/编辑 | 可用 | 继承数据集选择；标准主图和关联小图参考、框选、缩放、类别编辑、撤销与 VOC XML 保存 |
-| 自动预标注 | 预留 | 界面和能力调度方向已确定，专业模型与通用模型调用尚待接入 |
-| 工具集 | 部分实现 | 为流程和 llm_agent 提供能力引用，支持分类筛选、关键词检索、单选、多选、分类全选和项目级移除 |
-| 数据同步 | 可用 | 默认增量且不覆盖；选择单个数据集后可覆盖更新，按数据组写入标准目录 |
-| 能力中心 | 可用 | GitHub 与本地目录分析、能力审核发布、分类展示和项目工具集引用 |
-| AI 能力分析 | 可用 | 支持 OpenRouter 和 DeepSeek，将来源拆分为候选能力并自动分类 |
-| 能力审核与发布 | 可用 | 未审核、已发布、已停用、已删除状态；批量发布、检索、恢复 |
-| 能力编辑 | 可用 | 修改名称、类型、说明、标签、调用方式、运行环境、输入输出和依赖 |
-| 策略中心 | 规划中 | 当前主要为页面框架，等待数据中心和能力中心产出后继续完善 |
-
-## 数据组织约定
-
-平台不强制原始目录完全标准化，而是通过 AI 分析或手工示例识别三个核心层级：
-
-```text
-类型 / [状态或冗余目录] / 分支 / [状态或冗余目录] / 版本 / [状态目录]
-```
-
-例如：
-
-```text
-visionengine_geometry/
-└── click_the_two_matching_shapes/
-    ├── 20261109/
-    ├── 20261111/
-    └── unsolved/
-```
-
-- **类型**：数据集或能力大类。
-- **分支**：具体任务或场景。
-- **版本**：通常使用 8 位日期，也允许类型、分支和版本指向同一路径以兼容简单数据集。
-- **状态路径**：如 `train`、`test`、`unsolved`、`failed`、`reviewed`，用于只查看匹配状态的数据。
-- **冗余目录**：未被选为核心层级或状态的中间目录，不参与标准层级展示。
-
-数据源根目录是分析边界，不会因为目录名包含下划线就被机械拆成额外层级。例如选择 `visionengine/visionengine_geometry` 时，公共来源前缀 `visionengine` 不进入标准层级，任务目录仍作为可独立编辑的分支。AI 返回的大类和版本必须能在数据源名称或真实相对目录中找到依据；`GUI`、`CV`、`未标注` 等不存在于目录中的概念不会写入映射，无实际版本目录时使用 `unknown`。
-
-### 图像组识别
-
-本地扫描器当前支持以下组合：
-
-1. 单张主图。
-2. 主图和多张伴随图，支持 `主图名_数字`、`_icon数字`、`_bg` 等规则。
-3. 跨 `images/imgs`、`icon`、`bg`、`xml/annotations/labels` 等平级目录组合主图、伴随图和 VOC XML。
-4. AI 从受限的目录与文件名样本中补充内容目录角色和后缀规则；图像及 XML 内容不会发送给 LLM。
-
-数据源和数据集浏览都以主图为核心，类型、分支和版本后的数量均表示主图数据组数，不把关联小图重复计数。只选择类型时按分支分块，只选择分支时按版本分块；数据集页面根据当前内容区域宽度动态请求并展示单行预览，每块显示 1–20 个固定尺寸卡片，选择具体版本后进入完整分页。“数据组”模式汇总伴随图，“标注”模式在原图坐标系上渲染 XML 框。右侧详情可浏览全部关联小图，并可将任意小图切换到主预览区。
-
-核心标准目录浏览结果在 API 进程内缓存。类型、分支和版本切换复用同一份扫描结果；数据同步、修改存储配置或主动刷新时缓存失效。数据中心页面顺序为“数据管理 / 数据源 / 数据同步 / 数据集 / 标注/编辑 / 工具集”，各页签首次访问后保持挂载，切换时不会清空筛选、同步记录、浏览位置、标注编辑或工具选择。每次进入标注/编辑时都会以数据集当前选择为准，继承标准层级与当前资产；样本队列、主画布、关联小图、XML 读取和保存统一使用标准存储接口。
-
-### 标准数据同步
-
-- 默认同步全部已识别数据集，仅新增文件，遇到同名文件时跳过。
-- 只有选择单个“类型 / 分支 / 版本”数据集后才能启用覆盖更新。
-- 同步以主图组为入口，将跨目录关联的 `bg`、`icon`、XML 等文件汇总到同一标准版本目录。
-- 消除版本以下原目录时会预先检测同名主图；发生冲突的组使用由原相对路径生成的稳定短标识，主图、伴随图和 XML 使用同一组名，避免跳过或覆盖其他任务的数据。
-- 数据同步结果区分数据组、关联文件、新增、更新和跳过数量；标准目录不可写时返回明确错误，不再只返回通用 500。
-- 原来源目录保持不变；标注/编辑页面将 XML 保存到标准图像旁。数据源原位标注 API 仍保留用于兼容直接维护来源 XML 的场景。
+| 本机工作台 | 可用 | Chat/CLI 风格首页、任务列表、执行器选择和上下文入口 |
+| CLI 探测 | 可用 | 已检测 Codex CLI、Claude Code，预留 DSH |
+| 任务持久化 | 可用 | SQLite 保存草稿、状态、工作目录、权限和时间 |
+| CLI 运行 | 可用 | 显式启动、并行运行、停止、重启中断恢复 |
+| 过程与结果 | 可用 | JSONL 事件、最终回答、退出码、文件变化和结果 JSON |
+| 数据中心 | 可用 | 本地目录索引、层级分析、同步、浏览和标注 |
+| 能力中心 | 可用 | GitHub/目录分析、审核、分类、编辑和发布 |
+| 远程数据源 | 部分实现 | OSS、MinIO、Redis、MongoDB 当前主要保存配置 |
+| 桌面外壳 | 待接入 | 当前本机 UI 和 API 已可运行，Tauri 尚未初始化 |
+| 问题与决策记录 | 下一阶段 | 从数据变化和任务结果形成简洁决策记录 |
+| 登录与云同步 | 不在当前范围 | 本地个人使用阶段不开发 |
 
 ## 技术架构
 
 ```text
 React 19 + TypeScript + Vite
-              │ /api proxy
+              │ 本地 API
               ▼
        FastAPI + Pydantic
-              │
-      ┌───────┴────────┐
-      │                │
-Local JSON       MongoDB（可选）
-      │
-本地数据源 + 本地受管存储
+        │             │
+        │             ├── Codex / Claude Code CLI
+        │             └── SQLite 执行记录 + JSONL 产物
+        ▼
+本地 JSON / 可选 MongoDB
+        │
+本地数据源 + 标准数据目录
 ```
 
 | 层级 | 技术 |
 | --- | --- |
-| Web | React 19、TypeScript、Vite、Lucide Icons |
-| API | Python、FastAPI、Pydantic、Uvicorn |
-| 默认持久化 | 本地 JSON |
-| 可选持久化 | MongoDB |
-| 标注格式 | Pascal VOC XML |
-| AI 接入 | OpenAI-compatible Chat Completions；当前提供 OpenRouter、DeepSeek 配置 |
+| App UI | React 19、TypeScript、Vite、Lucide Icons |
+| 本地业务服务 | Python、FastAPI、Pydantic、Uvicorn |
+| 任务记录 | Python `sqlite3`，WAL 模式 |
+| 数据中心记录 | 本地 JSON；可选 MongoDB |
+| 执行产物 | JSONL、JSON、Git 状态和文件哈希 |
+| 标注 | Pascal VOC XML |
+| AI 分析 | OpenAI-compatible Chat Completions；支持 OpenRouter、DeepSeek 配置 |
+| 桌面方向 | Tauri 2，尚未接入 |
+
+React 当前是桌面 App 的界面实现，不代表产品继续走传统 Web 平台路线。开发阶段仍通过本地浏览器检查 UI；桌面外壳接入后，用户只需启动 VisPraxis App。
 
 ## 项目结构
 
 ```text
 VisPraxis/
 ├── apps/
-│   ├── api/                  # FastAPI 服务、扫描器、仓储和能力分析
+│   ├── api/
 │   │   ├── app/
-│   │   └── data/             # 本地运行数据，已加入 .gitignore
-│   └── web/                  # React 单页应用
-├── packages/
-│   └── contracts/            # 前端共享 TypeScript 类型
-├── docs/
-│   └── API.md                # API 索引和示例
-├── package.json              # npm workspace 与统一脚本
+│   │   │   ├── execution_service.py
+│   │   │   ├── capability_service.py
+│   │   │   └── ...
+│   │   ├── tests/
+│   │   └── data/                 # 本地运行数据，Git 已忽略
+│   └── web/                      # 当前 App UI，后续作为桌面窗口内容
+├── packages/contracts/           # 前端共享 TypeScript 类型
+├── docs/API.md
 └── README.md
 ```
 
@@ -131,106 +203,68 @@ VisPraxis/
 - Node.js 20+
 - npm 10+
 - Python 3.11+
+- 可选：Codex CLI、Claude Code
 
-### 安装
+### 安装与启动
 
 ```powershell
 npm install
 python -m pip install -r apps/api/requirements.txt
-```
-
-### 启动
-
-```powershell
 npm run dev
 ```
 
-启动后可访问：
+开发入口：
 
-- Web：<http://127.0.0.1:5173/>
+- UI：<http://127.0.0.1:5173/>
 - API：<http://127.0.0.1:4101/>
 - OpenAPI：<http://127.0.0.1:4101/docs>
 - 健康检查：<http://127.0.0.1:4101/health>
 
-前端开发服务器会将 `/api` 请求代理到 `127.0.0.1:4101`。
-
-### 构建与检查
+### 构建与测试
 
 ```powershell
 npm run build
-npm run typecheck
+python -m pytest tests -q --basetemp data/.pytest_runtime
 ```
 
-## 持久化配置
+Python 测试命令从 `apps/api` 目录运行。
 
-默认使用本地 JSON，不需要预先安装数据库：
+## 本地配置
 
-- 数据源、资产索引和存储设置：`apps/api/data/catalog.json`
-- AI 设置和能力记录：`apps/api/data/capabilities.json`
-
-`apps/api/data/` 已被 Git 忽略。当前 API Key 会保存在本机能力配置文件中，仅适用于本地开发环境，请勿提交或共享该文件。
-
-可通过环境变量切换数据目录或 MongoDB：
+主要环境变量：
 
 | 环境变量 | 作用 | 默认值 |
 | --- | --- | --- |
-| `VISPRAXIS_DATA_FILE` | 数据目录 JSON 文件路径 | `apps/api/data/catalog.json` |
-| `VISPRAXIS_MONGODB_URI` | 设置后启用 MongoDB 仓储 | 未设置 |
+| `VISPRAXIS_DATA_FILE` | 数据中心 JSON 文件 | `apps/api/data/catalog.json` |
+| `VISPRAXIS_MONGODB_URI` | 设置后使用 MongoDB 仓储 | 未设置 |
 | `VISPRAXIS_MONGODB_DATABASE` | MongoDB 数据库名 | `vispraxis` |
+| `VISPRAXIS_RUNTIME_DB` | Agent 任务 SQLite | `apps/api/data/runtime.db` |
+| `VISPRAXIS_EXECUTION_DIR` | CLI 执行产物目录 | `apps/api/data/executions` |
 
-```powershell
-$env:VISPRAXIS_MONGODB_URI = "mongodb://127.0.0.1:27017"
-$env:VISPRAXIS_MONGODB_DATABASE = "vispraxis"
-npm run dev
-```
+`apps/api/data/` 已被 Git 忽略。API Key、原始数据、模型和执行日志不得提交到仓库。
 
-MongoDB 只保存来源定义、映射、扫描索引、XML 摘要、处理元数据和存储配置；原始图片仍保留在源端。
+## API 领域
 
-## AI 能力接入
-
-在“系统设置 → AI 基础设施”中配置 LLM 提供方、Base URL、模型和 API Key。当前流程为：
-
-1. 从 GitHub、本地目录、说明文档或服务地址创建接入任务。
-2. 扫描来源中的入口、依赖和说明内容。
-3. 使用 LLM 判断项目边界，拆分模型、算法、脚本、工具或服务。
-4. 将分析结果保存到未审核清单。
-5. 人工检查后发布，发布能力才允许被其他模块调度。
-
-目前 GitHub 仓库和本地目录的扫描、AI 分析链路最完整；远程文档抓取和服务协议解析仍需继续实现。GitHub 分析会读取仓库归档并优先识别启动文件、CLI、包入口与服务入口，不会把全部文档拆成独立能力。
-
-## API
-
-接口按以下领域划分：
-
-- `/api/data-sources`：数据源注册、连接检查、同步、层级配置和资产查询。
-- `/api/storage`：标准数据受管存储配置。
+- `/api/executors`：本机 CLI 执行器探测。
+- `/api/executions`：任务草稿、启动、停止、事件和结果。
+- `/api/data-sources`：数据源、索引、层级和资产查询。
+- `/api/storage`：标准数据目录、层级与同步。
 - `/api/capabilities`：能力分析、导入、审核、编辑和删除状态。
-- `/api/filesystem`：本地目录选择器。
-- `/api/dashboard`：当前总览兼容接口。
+- `/api/filesystem`：本地目录浏览。
 
-完整接口说明见 [docs/API.md](docs/API.md)，运行环境中的准确请求模型以 FastAPI OpenAPI 页面为准。
-
-## 当前限制
-
-- 仅本地目录支持真实扫描和文件读取，远程数据源当前只保存配置。
-- GitHub 来源支持公开仓库归档分析；私有仓库认证和远程文档抓取尚未实现。
-- 工具集、自动预标注和策略执行器尚未形成完整后端任务系统。
-- 数据总览仍包含演示指标，不能作为生产统计依据。
-- 当前没有用户、权限、审计和密钥加密机制，不适合直接暴露到公网。
-- 本地扫描为同步执行，大规模目录后续需要改造成后台任务和增量索引。
+接口索引见 [docs/API.md](docs/API.md)，准确请求模型以 FastAPI OpenAPI 页面为准。
 
 ## 下一阶段
 
-1. 完善能力版本、配置适配和统一调用协议。
-2. 将已发布能力接入人工标注预标注与工具集。
-3. 增加任务队列、运行日志、取消和失败重试。
-4. 实现 OSS、MinIO、Redis 和 MongoDB 数据源适配器。
-5. 用真实资产和任务统计替换数据总览演示数据。
-6. 增加自动化测试、鉴权、密钥加密与部署配置。
+1. 将数据中心选择和能力卡片真正附加到任务上下文。
+2. 把 CLI 结果整理为“问题、证据、动作、验证、结论”决策记录。
+3. 增加项目选择、任务工作目录和多个任务会话管理。
+4. 支持失败重试、候选改动审核和结果接受/拒绝。
+5. 安装 Rust 工具链并接入 Tauri 2，将本地 UI 与服务封装为桌面 App。
 
-## 命名约定
+## 命名
 
-- 产品和文档名称：`VisPraxis`
-- GitHub 仓库、Python 包和命令：`vispraxis`
+- 产品与文档：`VisPraxis`
+- GitHub 仓库与 Python 命名：`vispraxis`
 - npm workspace：`@vispraxis/*`
 - 环境变量前缀：`VISPRAXIS_`
