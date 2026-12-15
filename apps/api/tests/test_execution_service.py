@@ -58,6 +58,11 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
     assert changed_comparison["prompt_changed"] is True
     assert changed_comparison["permission_changed"] is True
     assert changed_comparison["resources_added"][0]["name"] == "geometry"
+    decided = store.update_decision(changed["id"], "accepted", "结果符合预期")
+    assert decided["decision_status"] == "accepted"
+    assert decided["decision_note"] == "结果符合预期"
+    assert decided["decided_at"] is not None
+    assert store.lineage(changed["id"])[-1]["decision_status"] == "accepted"
 
 
 def test_projects_bind_and_filter_executions(tmp_path):

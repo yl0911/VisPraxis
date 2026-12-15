@@ -80,6 +80,12 @@ class ExecutionStore:
                 connection.execute("ALTER TABLE executions ADD COLUMN project_id TEXT")
             if "parent_execution_id" not in columns:
                 connection.execute("ALTER TABLE executions ADD COLUMN parent_execution_id TEXT")
+            if "decision_status" not in columns:
+                connection.execute("ALTER TABLE executions ADD COLUMN decision_status TEXT NOT NULL DEFAULT 'pending'")
+            if "decision_note" not in columns:
+                connection.execute("ALTER TABLE executions ADD COLUMN decision_note TEXT NOT NULL DEFAULT ''")
+            if "decided_at" not in columns:
+                connection.execute("ALTER TABLE executions ADD COLUMN decided_at TEXT")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
@@ -198,6 +204,21 @@ class ExecutionStore:
             str(source["project_id"]) if source.get("project_id") else None,
             execution_id,
         )
+
+    def update_decision(self, execution_id: str, status: str, note: str = "") -> dict[str, object]:
+        self.get(execution_id)
+        if status not in {"pending", "accepted", "rejected"}:
+            raise ValueError("未知决策状态")
+        note = note.strip()
+        if len(note) > 500:
+            raise ValueError("决策说明不能超过 500 字")
+        decided_at = _now() if status != "pending" or note else None
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE executions SET decision_status = ?, decision_note = ?, decided_at = ? WHERE id = ?",
+                (status, note, decided_at, execution_id),
+            )
+        return self.get(execution_id)
 
     @staticmethod
     def _record(row: sqlite3.Row) -> dict[str, object]:
@@ -459,6 +480,7 @@ class ExecutionStore:
                 "executor_id": record["executor_id"],
                 "permission_mode": record.get("permission_mode"),
                 "resource_count": len(resources) if isinstance(resources, list) else 0,
+                "decision_status": record.get("decision_status") or "pending",
                 "exit_code": result.get("exit_code") if result else None,
                 "changed_count": len(result.get("changed_by_execution") or result.get("newly_changed_files") or []) if result else 0,
                 "is_current": record["id"] == execution_id,

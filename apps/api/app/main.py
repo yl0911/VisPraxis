@@ -95,6 +95,11 @@ class ProjectContextUpdate(BaseModel):
     context: dict[str, object] = Field(default_factory=dict)
 
 
+class ExecutionDecisionUpdate(BaseModel):
+    status: str
+    note: str = ""
+
+
 @app.get("/api/projects")
 def projects_catalog():
     projects = execution_store.list_projects()
@@ -150,6 +155,16 @@ def start_execution(execution_id: str):
 def duplicate_execution(execution_id: str):
     try:
         return execution_store.duplicate(execution_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.put("/api/executions/{execution_id}/decision")
+def update_execution_decision(execution_id: str, payload: ExecutionDecisionUpdate):
+    try:
+        return execution_store.update_decision(execution_id, payload.status, payload.note)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="任务不存在") from error
     except ValueError as error:

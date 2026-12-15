@@ -486,6 +486,14 @@ p {
 .execution-result > div small { color: #929b95; font-size: 7px; }
 .execution-result > div b { color: #34453a; font-size: 12px; }
 .execution-result ul { margin: 10px 0 0; padding: 8px 8px 8px 23px; border-top: 1px solid #e4eae6; color: #657069; font: 8px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.execution-result > .decision-record { margin-top: 11px; padding: 9px 0 0; border-top: 1px solid #e1e8e3; display: flex; align-items: center; gap: 8px; }
+.decision-record input { min-width: 0; height: 29px; flex: 1; padding: 0 8px; border: 1px solid #dce4df; border-radius: 5px; outline: 0; background: #fff; font-size: 8px; }
+.decision-record input:focus { border-color: #9dbda9; }
+.decision-record > span { display: flex; gap: 4px; }
+.decision-record > span button { height: 27px; padding: 0 7px; border: 1px solid #d9e0dc; border-radius: 5px; background: #fff; color: #778179; display: flex; align-items: center; gap: 3px; font-size: 7px; }
+.decision-record > span button.active { border-color: #b5c3ba; background: #edf1ee; color: #4f5d54; }
+.decision-record > span button.active.accepted { border-color: #8fbea1; background: #e7f4eb; color: #2e7650; }
+.decision-record > span button.active.rejected { border-color: #d4a4a4; background: #faeaea; color: #9b4d4d; }
 .execution-result.failed { border-color: #e5cccc; background: #fff8f8; }
 .chat-composer { width: min(760px, calc(100% - 40px)); margin: auto auto 18px; border: 1px solid #ccd8d0; border-radius: 10px; background: #fff; box-shadow: 0 8px 24px rgba(31, 58, 41, .07); overflow: hidden; }
 .composer-contexts { padding: 8px 9px 0; display: flex; flex-wrap: wrap; gap: 5px; }
