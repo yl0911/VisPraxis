@@ -358,9 +358,9 @@ export function App() {
             openData={() => { setView("preprocess"); setSubPage(0); }}
             openCapabilities={() => { setView("models"); setSubPage(0); }}
           />}
-        {view === "preprocess" && <div className="section-layout"><aside className="section-navigation"><header><ImageIcon size={18} /><span><b>数据中心</b><small>{viewDescriptions.preprocess}</small></span></header><nav>{subNav.preprocess.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}><span>{label}</span><ChevronRight size={13} /></button>)}</nav></aside><section className="section-content"><ImageDataCenter page={subPage} /></section></div>}
+        {view === "preprocess" && <div className="center-page"><nav className="center-horizontal-nav"><span><ImageIcon size={16} /><b>数据中心</b></span><div>{subNav.preprocess.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}>{label}</button>)}</div></nav><section className="center-page-content"><ImageDataCenter page={subPage} /></section></div>}
         {view === "solutions" && <StrategyLibrary openWorkspace={() => { setView("overview"); setSubPage(0); }} />}
-        {view === "models" && <div className="section-layout"><aside className="section-navigation"><header><Boxes size={18} /><span><b>能力中心</b><small>{viewDescriptions.models}</small></span></header><nav>{subNav.models.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}><span>{label}</span><ChevronRight size={13} /></button>)}</nav></aside><section className="section-content">{subPage < 2 ? <CapabilityCenter page={subPage} /> : <Reserved title={subNav.models[subPage]} />}</section></div>}
+        {view === "models" && <div className="center-page"><nav className="center-horizontal-nav"><span><Boxes size={16} /><b>能力中心</b></span><div>{subNav.models.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}>{label}</button>)}</div></nav><section className="center-page-content">{subPage < 2 ? <CapabilityCenter page={subPage} /> : <Reserved title={subNav.models[subPage]} />}</section></div>}
         {view === "postprocess" &&
           (subPage === 0 ? (
             <Postprocess />

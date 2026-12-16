@@ -326,6 +326,17 @@ p {
 .section-navigation > nav button svg { color: #a0aaa3; }
 .section-navigation > nav button.active svg { color: #4b8967; }
 .section-content { min-width: 0; padding: 0 16px 22px; overflow: auto; }
+.center-page { height: calc(100vh - 20px); border: 1px solid var(--line); border-radius: 9px; background: #fff; overflow: hidden; display: grid; grid-template-rows: 54px minmax(0, 1fr); }
+.center-horizontal-nav { min-width: 0; padding: 0 14px; border-bottom: 1px solid var(--line); background: #f8faf8; display: flex; align-items: center; gap: 20px; }
+.center-horizontal-nav > span { flex: 0 0 auto; color: #2f7451; display: flex; align-items: center; gap: 7px; }
+.center-horizontal-nav > span b { color: #34423a; font-size: 12px; }
+.center-horizontal-nav > div { min-width: 0; height: 100%; display: flex; align-items: stretch; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.center-horizontal-nav > div::-webkit-scrollbar { display: none; }
+.center-horizontal-nav button { position: relative; height: 100%; padding: 0 12px; border: 0; background: transparent; color: #737e76; white-space: nowrap; }
+.center-horizontal-nav button:hover { color: #355e47; background: #f0f4f1; }
+.center-horizontal-nav button.active { color: #286d4a; font-weight: 700; }
+.center-horizontal-nav button.active::after { height: 2px; position: absolute; left: 10px; right: 10px; bottom: 0; border-radius: 2px 2px 0 0; background: #347b56; content: ""; }
+.center-page-content { min-width: 0; padding: 0 16px 22px; overflow: auto; }
 .agent-rail,
 .workspace-context {
   min-width: 0;
