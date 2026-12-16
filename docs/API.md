@@ -35,7 +35,7 @@ Content-Type: application/json
 }
 ```
 
-`permission_mode` 接受 `read_only` 和 `workspace_write`，默认为只读。服务端只允许启动已登记执行器，不接受任意 Shell 命令。任务事件写入 `events.jsonl`，完成后生成包含最终回答、任务前后文件哈希、本次真实文件变化，以及“问题、证据、动作、验证、结论”结构化任务记忆的 `result.json`。
+`permission_mode` 接受 `read_only` 和 `workspace_write`，默认为只读。服务端只允许启动已登记执行器，不接受任意 Shell 命令。任务事件写入 `events.jsonl`，完成后生成包含最终回答、任务前后文件哈希、本次真实文件的新增/修改/删除分类，以及“问题、证据、动作、验证、结论”结构化任务记忆的 `result.json`。
 
 ## 数据源
 

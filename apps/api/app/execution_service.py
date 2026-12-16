@@ -566,6 +566,7 @@ class ExecutionStore:
             "finished_at": record["finished_at"],
             "error": record["error"],
         }
+        result["change_details"] = self._build_change_details(result)
         result["decision_record"] = self._build_decision_record(record, result)
         result_path = Path(str(record["log_path"])).parent / "result.json"
         result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -576,13 +577,46 @@ class ExecutionStore:
         result_path = Path(str(record["log_path"])).parent / "result.json"
         if result_path.exists():
             result = json.loads(result_path.read_text(encoding="utf-8"))
+            migrated = False
+            if "change_details" not in result:
+                result["change_details"] = self._build_change_details(result)
+                migrated = True
             if "decision_record" not in result:
                 result["decision_record"] = self._build_decision_record(record, result)
+                migrated = True
+            if migrated:
                 result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             return result
         if record["status"] in {"completed", "failed", "cancelled", "interrupted"}:
             return self._write_result(execution_id)
         return None
+
+    @staticmethod
+    def _build_change_details(result: dict[str, object]) -> list[dict[str, object]]:
+        before = result.get("before") if isinstance(result.get("before"), dict) else {}
+        after = result.get("after") if isinstance(result.get("after"), dict) else {}
+        before_hashes = before.get("file_hashes", {}) if isinstance(before, dict) else {}
+        after_hashes = after.get("file_hashes", {}) if isinstance(after, dict) else {}
+        before_hashes = before_hashes if isinstance(before_hashes, dict) else {}
+        after_hashes = after_hashes if isinstance(after_hashes, dict) else {}
+        changed = result.get("changed_by_execution") or result.get("newly_changed_files") or []
+        details: list[dict[str, object]] = []
+        for path in changed if isinstance(changed, list) else []:
+            name = str(path)
+            before_hash = before_hashes.get(name)
+            after_hash = after_hashes.get(name)
+            kind = "modified"
+            if not before_hash and after_hash:
+                kind = "created"
+            elif before_hash and not after_hash:
+                kind = "deleted"
+            details.append({
+                "path": name,
+                "kind": kind,
+                "before_hash": str(before_hash) if before_hash else None,
+                "after_hash": str(after_hash) if after_hash else None,
+            })
+        return details
 
     @staticmethod
     def _build_decision_record(record: dict[str, object], result: dict[str, object]) -> dict[str, object]:

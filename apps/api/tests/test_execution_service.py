@@ -173,6 +173,7 @@ def test_execution_result_extracts_final_agent_message(tmp_path):
     assert result["final_message"] == "任务完成"
     assert result["event_count"] == 2
     assert result["changed_by_execution"] == []
+    assert result["change_details"] == []
     assert result["decision_record"]["problem"] == "summarize"
     assert result["decision_record"]["action"] == "使用 codex 进行只读分析"
     assert result["decision_record"]["validation"] == "执行器正常退出，任务已完成"
@@ -186,12 +187,28 @@ def test_execution_result_extracts_final_agent_message(tmp_path):
     result_path = tmp_path / "executions" / created["id"] / "result.json"
     legacy = dict(result)
     legacy.pop("decision_record")
+    legacy.pop("change_details")
     result_path.write_text(execution_service.json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
     before_mtime = (tmp_path / "executions" / created["id"] / "after.json").stat().st_mtime_ns
     migrated = store.result(created["id"])
     assert migrated["decision_record"]["conclusion"] == "任务完成"
     assert migrated["changed_by_execution"] == []
+    assert migrated["change_details"] == []
     assert (tmp_path / "executions" / created["id"] / "after.json").stat().st_mtime_ns == before_mtime
+
+
+def test_change_details_classify_created_modified_and_deleted():
+    details = execution_service.ExecutionStore._build_change_details({
+        "changed_by_execution": ["created.py", "modified.py", "deleted.py"],
+        "before": {"file_hashes": {"modified.py": "old", "deleted.py": "gone"}},
+        "after": {"file_hashes": {"created.py": "new", "modified.py": "changed"}},
+    })
+
+    assert details == [
+        {"path": "created.py", "kind": "created", "before_hash": None, "after_hash": "new"},
+        {"path": "modified.py", "kind": "modified", "before_hash": "old", "after_hash": "changed"},
+        {"path": "deleted.py", "kind": "deleted", "before_hash": "gone", "after_hash": None},
+    ]
 
 
 def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):

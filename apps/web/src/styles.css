@@ -527,6 +527,14 @@ p {
 .execution-result > div small { color: #929b95; font-size: 7px; }
 .execution-result > div b { color: #34453a; font-size: 12px; }
 .execution-result ul { margin: 10px 0 0; padding: 8px 8px 8px 23px; border-top: 1px solid #e4eae6; color: #657069; font: 8px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.execution-result .change-evidence { padding: 8px; list-style: none; display: grid; gap: 4px; }
+.change-evidence li { min-width: 0; padding: 6px 7px; border-radius: 5px; background: #fff; display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 7px; }
+.change-evidence em { padding: 2px 4px; border-radius: 3px; text-align: center; font: 7px/1.4 inherit; font-style: normal; }
+.change-evidence em.created { background: #e4f3e8; color: #2e764e; }
+.change-evidence em.modified { background: #fff0d8; color: #94661f; }
+.change-evidence em.deleted { background: #f9e5e5; color: #9b4c4c; }
+.change-evidence code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #536057; font-size: 8px; }
+.change-evidence small { color: #9aa29c; font-size: 7px; }
 .execution-result > .decision-record { margin-top: 11px; padding: 9px 0 0; border-top: 1px solid #e1e8e3; display: flex; align-items: center; gap: 8px; }
 .decision-record input { min-width: 0; height: 29px; flex: 1; padding: 0 8px; border: 1px solid #dce4df; border-radius: 5px; outline: 0; background: #fff; font-size: 8px; }
 .decision-record input:focus { border-color: #9dbda9; }
