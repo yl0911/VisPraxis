@@ -208,6 +208,12 @@ class ExecutionStore:
             execution_id,
         )
 
+    def retry(self, execution_id: str) -> dict[str, object]:
+        source = self.get(execution_id)
+        if source["status"] not in {"failed", "cancelled", "interrupted"}:
+            raise ValueError("只有失败、已停止或中断的任务可以重试")
+        return self.duplicate(execution_id)
+
     def update_draft(self, execution_id: str, prompt: str, executor_id: str, permission_mode: str, context: dict[str, object]) -> dict[str, object]:
         record = self.get(execution_id)
         if record["status"] != "draft":

@@ -124,6 +124,34 @@ def test_execution_store_rejects_unknown_executor(tmp_path):
         raise AssertionError("unknown executor should be rejected")
 
 
+def test_failed_execution_retries_as_editable_version(tmp_path):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    failed = store.create(
+        "分析失败原因", "codex", str(tmp_path), "workspace_write",
+        {"resources": [{"id": "dataset:geometry", "name": "geometry"}]},
+    )
+    with store._connect() as connection:
+        connection.execute(
+            "UPDATE executions SET status = 'failed', finished_at = ?, exit_code = 1, error = ? WHERE id = ?",
+            (execution_service._now(), "执行器退出码 1", failed["id"]),
+        )
+
+    retry = store.retry(failed["id"])
+
+    assert retry["status"] == "draft"
+    assert retry["parent_execution_id"] == failed["id"]
+    assert retry["prompt"] == failed["prompt"]
+    assert retry["permission_mode"] == "workspace_write"
+    assert retry["context"] == failed["context"]
+    assert [item["id"] for item in store.lineage(retry["id"])] == [failed["id"], retry["id"]]
+    try:
+        store.retry(retry["id"])
+    except ValueError as error:
+        assert "只有失败" in str(error)
+    else:
+        raise AssertionError("draft execution should not be retried")
+
+
 def test_execution_result_extracts_final_agent_message(tmp_path):
     store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
     created = store.create("summarize", "codex", str(tmp_path))

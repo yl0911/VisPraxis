@@ -17,6 +17,7 @@ VisPraxis API 基于 FastAPI，开发环境默认监听 `http://127.0.0.1:4101`�
 | `POST` | `/api/executions` | 创建任务草稿，不会自动运行 |
 | `POST` | `/api/executions/{execution_id}/start` | 显式启动任务 |
 | `POST` | `/api/executions/{execution_id}/cancel` | 停止正在运行的任务 |
+| `POST` | `/api/executions/{execution_id}/retry` | 为失败、停止或中断任务生成可编辑重试草稿 |
 | `GET` | `/api/executions/{execution_id}/events` | 获取结构化 CLI 事件 |
 | `GET` | `/api/executions/{execution_id}/result` | 获取最终回答、退出码和文件变化摘要 |
 
