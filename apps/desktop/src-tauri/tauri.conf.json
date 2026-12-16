@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "identifier": "com.vispraxis.desktop",
   "build": {
-    "beforeDevCommand": "npm --prefix ../../.. run dev",
-    "beforeBuildCommand": "npm --prefix ../../.. run build -w @vispraxis/web",
+    "beforeDevCommand": "npm --prefix ../.. run dev",
+    "beforeBuildCommand": "npm --prefix ../.. run build -w @vispraxis/web",
     "devUrl": "http://127.0.0.1:5173",
     "frontendDist": "../../web/dist"
   },

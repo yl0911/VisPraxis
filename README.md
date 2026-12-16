@@ -6,7 +6,7 @@ VisPraxis（视抉）是一个面向个人视觉业务项目的本地工作台�
 
 VisPraxis 不重新实现通用 Agent。Codex CLI、Claude Code 等执行器负责完成任务；VisPraxis 负责准备数据和能力上下文、控制执行权限、呈现过程、保存结果，并逐步形成面向人的问题与决策记录。
 
-当前处于本地 App 核心验证阶段，不包含登录、云端协作和远程调度。开发界面暂时由 React 与本地 FastAPI 服务运行，后续将封装为桌面应用。
+当前处于本地 App 核心验证阶段，不包含登录、云端协作和远程调度。React 界面与本地 FastAPI 服务已经接入 Tauri 2 桌面窗口，开发模式可直接运行原生 App。
 
 ## GitHub 简介
 
@@ -145,7 +145,7 @@ GitHub 仓库或本地目录接入时，分析优先读取启动文件、CLI、�
 | 数据中心 | 可用 | 本地目录索引、层级分析、同步、浏览和标注 |
 | 能力中心 | 可用 | GitHub/目录分析、审核、分类、编辑和发布 |
 | 远程数据源 | 部分实现 | OSS、MinIO、Redis、MongoDB 当前主要保存配置 |
-| 桌面外壳 | 已初始化 | Tauri 2 工程已接入现有 UI；待安装 Rust 并完成 Python API sidecar 打包 |
+| 桌面外壳 | 开发可用 | Tauri 2 原生窗口已完成编译和运行验证；生产版仍需固化 Python API sidecar |
 | 问题与决策记录 | 可用 | 自动整理问题、证据、动作、验证和结论，并支持采用、拒绝与基准版本 |
 | 登录与云同步 | 不在当前范围 | 本地个人使用阶段不开发 |
 
@@ -190,7 +190,7 @@ VisPraxis/
 │   │   │   └── ...
 │   │   ├── tests/
 │   │   └── data/                 # 本地运行数据，Git 已忽略
-│   ├── web/                      # 当前 App UI，后续作为桌面窗口内容
+│   ├── web/                      # React App UI，同时用于桌面窗口内容
 │   └── desktop/                  # Tauri 2 桌面窗口与原生能力边界
 ├── packages/contracts/           # 前端共享 TypeScript 类型
 ├── docs/API.md
@@ -222,7 +222,7 @@ npm run dev
 - OpenAPI：<http://127.0.0.1:4101/docs>
 - 健康检查：<http://127.0.0.1:4101/health>
 
-安装 Rust 工具链后可启动桌面窗口：
+启动桌面开发窗口：
 
 ```powershell
 npm run desktop:dev
@@ -266,8 +266,8 @@ Python 测试命令从 `apps/api` 目录运行。
 
 ## 下一阶段
 
-1. 安装 Rust/MSVC 工具链并验证 Tauri 桌面窗口。
-2. 将 FastAPI 固化为本地 sidecar，补齐启动、健康检查、退出与生产打包。
+1. 将 FastAPI 固化为本地 sidecar，补齐启动、健康检查和退出管理。
+2. 启用 Tauri bundle，生成可以独立安装和启动的 Windows 桌面包。
 
 ## 命名
 
