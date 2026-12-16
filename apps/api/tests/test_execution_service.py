@@ -93,6 +93,12 @@ def test_projects_bind_and_filter_executions(tmp_path):
     assert store.get_project(first["id"])["context"] == updated["context"]
     assert [item["id"] for item in store.list(project_id=first["id"])] == [task["id"]]
     assert store.list(project_id=second["id"]) == []
+    repeated = store.duplicate(task["id"])
+    families = store.families(first["id"])
+    assert len(families) == 1
+    assert families[0]["version_count"] == 2
+    assert families[0]["latest_id"] == repeated["id"]
+    assert families[0]["version_ids"] == [task["id"], repeated["id"]]
 
 
 def test_execution_store_rejects_unknown_executor(tmp_path):

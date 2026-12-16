@@ -257,6 +257,44 @@ class ExecutionStore:
                 rows = connection.execute("SELECT * FROM executions ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [self._record(row) for row in rows]
 
+    def families(self, project_id: str, limit: int = 50) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM executions WHERE project_id = ? ORDER BY created_at ASC",
+                (project_id,),
+            ).fetchall()
+        records = [self._record(row) for row in rows]
+        by_id = {str(item["id"]): item for item in records}
+        grouped: dict[str, list[dict[str, object]]] = {}
+        for record in records:
+            root = record
+            visited: set[str] = set()
+            while root.get("parent_execution_id") and str(root["parent_execution_id"]) in by_id and str(root["id"]) not in visited:
+                visited.add(str(root["id"]))
+                root = by_id[str(root["parent_execution_id"])]
+            grouped.setdefault(str(root["id"]), []).append(record)
+        families: list[dict[str, object]] = []
+        for root_id, versions in grouped.items():
+            versions.sort(key=lambda item: str(item["created_at"]))
+            root, latest = by_id[root_id], versions[-1]
+            baseline = next((item for item in reversed(versions) if item.get("is_baseline")), None)
+            families.append({
+                "id": root_id,
+                "title": root["title"],
+                "version_count": len(versions),
+                "version_ids": [item["id"] for item in versions],
+                "latest_id": latest["id"],
+                "latest_status": latest["status"],
+                "latest_created_at": latest["created_at"],
+                "baseline_id": baseline["id"] if baseline else None,
+                "baseline_version": versions.index(baseline) + 1 if baseline else None,
+                "running_count": sum(item["status"] in {"starting", "running", "stopping"} for item in versions),
+                "executor_id": latest["executor_id"],
+                "permission_mode": latest.get("permission_mode") or "read_only",
+            })
+        families.sort(key=lambda item: str(item["latest_created_at"]), reverse=True)
+        return families[:limit]
+
     def get(self, execution_id: str) -> dict[str, object]:
         with self._connect() as connection:
             row = connection.execute("SELECT * FROM executions WHERE id = ?", (execution_id,)).fetchone()

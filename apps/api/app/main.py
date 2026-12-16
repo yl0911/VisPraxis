@@ -131,6 +131,11 @@ def executions_catalog(project_id: str | None = None):
     return {"items": execution_store.list(project_id=project_id)}
 
 
+@app.get("/api/execution-families")
+def execution_families(project_id: str = Query(min_length=1)):
+    return {"items": execution_store.families(project_id)}
+
+
 @app.post("/api/executions", status_code=201)
 def create_execution(payload: ExecutionCreate):
     try:

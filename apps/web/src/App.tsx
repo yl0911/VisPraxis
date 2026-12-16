@@ -139,6 +139,19 @@ interface ExecutionLineageItem {
   decision_status: "pending" | "accepted" | "rejected";
   is_baseline: boolean;
 }
+interface ExecutionFamily {
+  id: string;
+  title: string;
+  version_count: number;
+  version_ids: string[];
+  latest_id: string;
+  latest_status: ExecutionInfo["status"];
+  baseline_id?: string | null;
+  baseline_version?: number | null;
+  running_count: number;
+  executor_id: string;
+  permission_mode: string;
+}
 interface ExecutionComparison {
   current_id: string;
   parent_id: string;
@@ -399,6 +412,7 @@ function LocalWorkspace({
   const [prompt, setPrompt] = useState("");
   const [permissionMode, setPermissionMode] = useState<"read_only" | "workspace_write">("read_only");
   const [executions, setExecutions] = useState<ExecutionInfo[]>([]);
+  const [executionFamilies, setExecutionFamilies] = useState<ExecutionFamily[]>([]);
   const [selectedExecution, setSelectedExecution] = useState<string>();
   const [taskMessage, setTaskMessage] = useState("");
   const [executionEvents, setExecutionEvents] = useState<unknown[]>([]);
@@ -419,12 +433,14 @@ function LocalWorkspace({
   const [projectRoots, setProjectRoots] = useState<string[]>([]);
   const [projectParent, setProjectParent] = useState<string | null>(null);
   const [projectDirectories, setProjectDirectories] = useState<{ name: string; path: string }[]>([]);
-  const loadExecutions = (projectId = activeProjectId) => fetch(`/api/executions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`)
-    .then((response) => response.ok ? response.json() : Promise.reject())
-    .then((payload: { items: ExecutionInfo[] }) => {
-      setExecutions(payload.items);
-      setSelectedExecution((current) => current && payload.items.some((item) => item.id === current) ? current : payload.items[0]?.id);
-    });
+  const loadExecutions = (projectId = activeProjectId) => Promise.all([
+    fetch(`/api/executions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`).then((response) => response.ok ? response.json() : Promise.reject()),
+    projectId ? fetch(`/api/execution-families?project_id=${encodeURIComponent(projectId)}`).then((response) => response.ok ? response.json() : Promise.reject()) : Promise.resolve({ items: [] }),
+  ]).then(([executionPayload, familyPayload]: [{ items: ExecutionInfo[] }, { items: ExecutionFamily[] }]) => {
+    setExecutions(executionPayload.items);
+    setExecutionFamilies(familyPayload.items);
+    setSelectedExecution((current) => current && executionPayload.items.some((item) => item.id === current) ? current : familyPayload.items[0]?.latest_id);
+  });
   useEffect(() => {
     fetch("/api/executors")
       .then((response) => response.ok ? response.json() : Promise.reject())
@@ -515,12 +531,12 @@ function LocalWorkspace({
     if (!response.ok) { setTaskMessage(payload.detail || "项目添加失败"); return; }
     const project = payload as ProjectInfo;
     setProjects((items) => [...items.filter((item) => item.id !== project.id), project]);
-    setActiveProjectId(project.id); setSelectedContexts(project.context?.resources || []); setExecutions([]); setSelectedExecution(undefined); setProjectPicker(false); setProjectName("");
+    setActiveProjectId(project.id); setSelectedContexts(project.context?.resources || []); setExecutions([]); setExecutionFamilies([]); setSelectedExecution(undefined); setProjectPicker(false); setProjectName("");
     await loadExecutions(project.id);
   };
   const switchProject = async (projectId: string) => {
     const project = projects.find((item) => item.id === projectId);
-    setActiveProjectId(projectId); setSelectedContexts(project?.context?.resources || []); setSelectedExecution(undefined); setExecutions([]);
+    setActiveProjectId(projectId); setSelectedContexts(project?.context?.resources || []); setSelectedExecution(undefined); setExecutions([]); setExecutionFamilies([]);
     await loadExecutions(projectId);
   };
   const changeExecution = async (execution: ExecutionInfo, action: "start" | "cancel") => {
@@ -556,7 +572,7 @@ function LocalWorkspace({
         <header><span><Bot size={18} /></span><div><b>本地任务</b><small>按项目持续保留上下文</small></div><button title="添加项目" onClick={() => { setProjectPicker(true); browseProjectDirectory(); }}><Plus size={15} /></button></header>
         <div className="project-switch"><FolderTree size={13} /><select value={activeProjectId} onChange={(event) => switchProject(event.target.value)}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select><small>{activeProject?.git_branch || "本地目录"}</small></div>
         <button className={`task-session ${!currentExecution ? "active" : ""}`} onClick={() => setSelectedExecution(undefined)}><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
-        {executions.map((execution) => <div className={`task-session ${selectedExecution === execution.id ? "active" : ""}`} key={execution.id}><button onClick={() => setSelectedExecution(execution.id)}><i className={execution.status} /><span><b>{execution.title}</b><small>{execution.executor_id} · {execution.permission_mode === "workspace_write" ? "可修改" : "只读"} · {execution.status}</small></span></button>{execution.status === "draft" && <button className="task-run" onClick={() => changeExecution(execution, "start")}><Play size={12} /></button>}{["starting", "running"].includes(execution.status) && <button className="task-run stop" onClick={() => changeExecution(execution, "cancel")}><X size={12} /></button>}</div>)}
+        {executionFamilies.map((family) => { const latest = executions.find((execution) => execution.id === family.latest_id); const active = !!selectedExecution && family.version_ids.includes(selectedExecution); return <div className={`task-session ${active ? "active" : ""}`} key={family.id}><button onClick={() => setSelectedExecution(family.latest_id)}><i className={family.latest_status} /><span><b>{family.title}</b><small>{family.executor_id} · {family.version_count} 个版本 · {family.baseline_version ? `基准 V${family.baseline_version}` : family.latest_status}</small></span></button>{latest?.status === "draft" && <button className="task-run" onClick={() => changeExecution(latest, "start")}><Play size={12} /></button>}{latest && ["starting", "running"].includes(latest.status) && <button className="task-run stop" onClick={() => changeExecution(latest, "cancel")}><X size={12} /></button>}</div>; })}
         <footer><span><HardDrive size={13} />所有记录仅保存在本机</span></footer>
       </aside>
 
