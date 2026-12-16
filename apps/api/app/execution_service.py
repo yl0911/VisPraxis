@@ -544,11 +544,12 @@ class ExecutionStore:
             path for path in before_files | after_files
             if before_hashes.get(path) != after_hashes.get(path)
         )
+        final_message = messages[-1] if messages else ""
         result = {
             "execution_id": execution_id,
             "status": record["status"],
             "exit_code": record["exit_code"],
-            "final_message": messages[-1] if messages else "",
+            "final_message": final_message,
             "event_count": len(events),
             "changed_files": sorted(after_files),
             "newly_changed_files": sorted(after_files - before_files),
@@ -559,6 +560,7 @@ class ExecutionStore:
             "finished_at": record["finished_at"],
             "error": record["error"],
         }
+        result["decision_record"] = self._build_decision_record(record, result)
         result_path = Path(str(record["log_path"])).parent / "result.json"
         result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return result
@@ -567,10 +569,42 @@ class ExecutionStore:
         record = self.get(execution_id)
         result_path = Path(str(record["log_path"])).parent / "result.json"
         if result_path.exists():
-            return json.loads(result_path.read_text(encoding="utf-8"))
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            if "decision_record" not in result:
+                result["decision_record"] = self._build_decision_record(record, result)
+                result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            return result
         if record["status"] in {"completed", "failed", "cancelled", "interrupted"}:
             return self._write_result(execution_id)
         return None
+
+    @staticmethod
+    def _build_decision_record(record: dict[str, object], result: dict[str, object]) -> dict[str, object]:
+        context = record.get("context")
+        resources = context.get("resources", []) if isinstance(context, dict) else []
+        changed = result.get("changed_by_execution") or result.get("newly_changed_files") or []
+        changed_count = len(changed) if isinstance(changed, list) else 0
+        event_count = int(result.get("event_count") or 0)
+        succeeded = record["status"] == "completed" and record["exit_code"] == 0
+        return {
+            "problem": str(record["prompt"]),
+            "evidence": [
+                f"本次附加 {len(resources) if isinstance(resources, list) else 0} 项资源上下文",
+                f"执行过程记录 {event_count} 条事件",
+                f"工作区由本次任务实际改动 {changed_count} 个文件",
+            ],
+            "action": (
+                f"使用 {record['executor_id']} 执行，并修改 {changed_count} 个文件"
+                if str(record.get("permission_mode")) == "workspace_write"
+                else f"使用 {record['executor_id']} 进行只读分析"
+            ),
+            "validation": (
+                "执行器正常退出，任务已完成"
+                if succeeded
+                else f"任务状态为 {record['status']}，退出码 {record['exit_code'] if record['exit_code'] is not None else '-'}"
+            ),
+            "conclusion": str(result.get("final_message") or record.get("error") or "未生成结论"),
+        }
 
     def lineage(self, execution_id: str, limit: int = 20) -> list[dict[str, object]]:
         root_id = execution_id

@@ -512,6 +512,16 @@ p {
 .execution-result > header em { padding: 3px 6px; border-radius: 4px; background: #e0eee5; color: #347252; font-size: 7px; font-style: normal; }
 .execution-result > header button { height: 25px; padding: 0 7px; border: 1px solid #cbdcd1; border-radius: 5px; background: #fff; color: #347252; display: flex; align-items: center; gap: 4px; font-size: 8px; }
 .execution-result > p { margin-top: 11px; color: #4f5c54; font-size: 9px; line-height: 1.65; white-space: pre-wrap; }
+.structured-record { margin-top: 11px; border: 1px solid #dfe8e2; border-radius: 7px; background: #fff; overflow: hidden; }
+.structured-record > header { padding: 8px 9px; border-bottom: 1px solid #e8edea; display: flex; align-items: center; justify-content: space-between; }
+.structured-record > header b { color: #3c5c49; font-size: 8px; }
+.structured-record > header small { color: #99a19c; font-size: 7px; }
+.structured-record dl { margin: 0; display: grid; }
+.structured-record dl > div { padding: 8px 9px; border-bottom: 1px solid #eef1ef; display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 7px; }
+.structured-record dl > div:last-child { border-bottom: 0; }
+.structured-record dt { color: #79847d; font-size: 7px; }
+.structured-record dd { margin: 0; color: #46544b; font-size: 8px; line-height: 1.55; white-space: pre-wrap; }
+.structured-record dd > span { display: block; }
 .execution-result > div { margin-top: 12px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
 .execution-result > div span { padding: 8px; border-radius: 5px; background: #fff; display: grid; gap: 3px; }
 .execution-result > div small { color: #929b95; font-size: 7px; }

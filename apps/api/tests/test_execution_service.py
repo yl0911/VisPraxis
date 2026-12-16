@@ -145,6 +145,25 @@ def test_execution_result_extracts_final_agent_message(tmp_path):
     assert result["final_message"] == "任务完成"
     assert result["event_count"] == 2
     assert result["changed_by_execution"] == []
+    assert result["decision_record"]["problem"] == "summarize"
+    assert result["decision_record"]["action"] == "使用 codex 进行只读分析"
+    assert result["decision_record"]["validation"] == "执行器正常退出，任务已完成"
+    assert result["decision_record"]["conclusion"] == "任务完成"
+    assert result["decision_record"]["evidence"] == [
+        "本次附加 0 项资源上下文",
+        "执行过程记录 2 条事件",
+        "工作区由本次任务实际改动 0 个文件",
+    ]
+
+    result_path = tmp_path / "executions" / created["id"] / "result.json"
+    legacy = dict(result)
+    legacy.pop("decision_record")
+    result_path.write_text(execution_service.json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    before_mtime = (tmp_path / "executions" / created["id"] / "after.json").stat().st_mtime_ns
+    migrated = store.result(created["id"])
+    assert migrated["decision_record"]["conclusion"] == "任务完成"
+    assert migrated["changed_by_execution"] == []
+    assert (tmp_path / "executions" / created["id"] / "after.json").stat().st_mtime_ns == before_mtime
 
 
 def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):
