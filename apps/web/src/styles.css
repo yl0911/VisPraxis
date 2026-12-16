@@ -5020,6 +5020,58 @@ body .shell textarea {
   align-items: center;
   font-size: 8px;
 }
+
+.strategy-page { padding-top: 14px; display: grid; gap: 13px; }
+.strategy-hero { min-height: 150px; padding: 24px 26px; border: 1px solid #d6e2da; border-radius: 11px; background: linear-gradient(120deg, #f7faf8, #eaf4ed); display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+.strategy-hero > div { max-width: 720px; }
+.strategy-hero small { color: #347453; font-size: 10px; font-weight: 800; letter-spacing: .1em; }
+.strategy-hero h2 { margin-top: 6px; font-size: 26px; }
+.strategy-hero p { margin-top: 8px; color: #68746c; font-size: 12px !important; line-height: 1.7 !important; }
+.strategy-toolbar { min-height: 52px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; display: flex; align-items: center; gap: 10px; }
+.strategy-toolbar label { height: 34px; padding: 0 9px; border: 1px solid #d9e2dc; border-radius: 6px; display: flex; align-items: center; gap: 6px; color: #48705a; }
+.strategy-toolbar label span { color: #727d75; font-size: 10px; }
+.strategy-toolbar select { min-width: 160px; border: 0; outline: 0; background: transparent; font-weight: 650; }
+.strategy-toolbar > span { min-width: 0; flex: 1; color: #8a938d; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.strategy-toolbar > em { padding: 5px 8px; border-radius: 5px; background: #edf4ef; color: #347250; font-size: 10px; font-style: normal; }
+.strategy-message { min-height: 38px; padding: 0 12px; border: 1px solid #cce0d2; border-radius: 7px; background: #f0f8f2; color: #347451; display: flex; align-items: center; gap: 6px; font-size: 11px; }
+.strategy-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); align-items: start; gap: 12px; }
+.strategy-grid > article { min-height: 300px; padding: 17px; border: 1px solid #dce4de; border-radius: 9px; background: #fff; display: flex; flex-direction: column; }
+.strategy-grid article > header { display: flex; align-items: center; gap: 9px; }
+.strategy-grid article > header > i { width: 36px; height: 36px; flex: 0 0 auto; border-radius: 8px; background: #e5f1e8; color: #2f7350; display: grid; place-items: center; }
+.strategy-grid article > header > span { min-width: 0; flex: 1; }
+.strategy-grid article > header small { color: #7c8780; font-size: 10px; }
+.strategy-grid article > header h3 { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+.strategy-grid article > header > button { width: 28px; height: 28px; border: 0; border-radius: 5px; background: transparent; color: #a06661; display: grid; place-items: center; }
+.strategy-grid article > p { min-height: 48px; margin-top: 14px; color: #68736b; }
+.strategy-prompt { min-height: 96px; margin-top: 12px; padding: 11px; border-radius: 7px; background: #f6f8f6; display: grid; align-content: start; gap: 6px; }
+.strategy-prompt small { color: #357353; font-size: 10px; font-weight: 700; }
+.strategy-prompt span { color: #5c675f; display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 4; font-size: 11px; line-height: 1.55; white-space: pre-wrap; }
+.strategy-grid article > footer { margin-top: auto; padding-top: 14px; display: flex; align-items: center; gap: 7px; }
+.strategy-grid article > footer > span { color: #78837b; display: flex; align-items: center; gap: 4px; font-size: 10px; }
+.strategy-grid article > footer > button { height: 32px; margin-left: auto; padding: 0 10px; border: 0; border-radius: 6px; background: #2b714f; color: #fff; display: flex; align-items: center; gap: 5px; }
+.strategy-grid article > footer > button:disabled { background: #bdc9c1; }
+.strategy-empty { grid-column: 1 / -1; min-height: 260px; border: 1px dashed #cfdad2; border-radius: 9px; background: #fafcfa; color: #879189; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; }
+.strategy-empty b { color: #4d5b51; font-size: 14px; }
+.strategy-empty span { font-size: 11px; }
+.strategy-empty button { margin-top: 7px; }
+.strategy-editor { width: min(720px, calc(100vw - 32px)); max-height: calc(100vh - 40px); border-radius: 10px; background: #fff; box-shadow: 0 22px 70px rgba(25, 43, 31, .24); overflow: auto; }
+.strategy-editor > header { padding: 18px 20px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; gap: 15px; }
+.strategy-editor > header small { color: #357352; font-size: 10px; }
+.strategy-editor > header h2 { margin-top: 3px; font-size: 19px; }
+.strategy-editor > header p { margin-top: 5px; color: #77817a; }
+.strategy-editor > header button { width: 30px; height: 30px; border: 0; background: transparent; display: grid; place-items: center; }
+.strategy-editor > div { padding: 18px 20px; display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
+.strategy-editor label { min-width: 0; display: grid; gap: 5px; }
+.strategy-editor label.wide, .strategy-editor aside { grid-column: 1 / -1; }
+.strategy-editor label > span { color: #5f6b63; font-size: 11px; font-weight: 650; }
+.strategy-editor input, .strategy-editor select, .strategy-editor textarea { width: 100%; padding: 9px 10px; border: 1px solid #d8e1da; border-radius: 6px; outline: 0; resize: vertical; }
+.strategy-editor input:focus, .strategy-editor select:focus, .strategy-editor textarea:focus { border-color: #70a083; box-shadow: 0 0 0 2px #e5f0e9; }
+.strategy-editor aside { padding: 11px; border: 1px solid #d9e5dc; border-radius: 7px; background: #f2f8f4; color: #347451; display: flex; align-items: center; gap: 8px; }
+.strategy-editor aside span { display: grid; gap: 3px; }
+.strategy-editor aside b { font-size: 11px; }
+.strategy-editor aside small { color: #718078; font-size: 10px; }
+.strategy-editor > footer { padding: 12px 20px; border-top: 1px solid var(--line); background: #fafbfa; display: flex; justify-content: flex-end; gap: 8px; }
+@media (max-width: 720px) { .strategy-hero { align-items: flex-start; flex-direction: column; } .strategy-editor > div { grid-template-columns: 1fr; } .strategy-editor label.wide, .strategy-editor aside { grid-column: auto; } }
 .capability-intro {
   min-height: 112px;
   padding: 20px 22px;

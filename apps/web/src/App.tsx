@@ -100,6 +100,19 @@ interface ProjectInfo {
   created_at: string;
   context?: { resources?: ContextOption[] };
 }
+interface StrategyInfo {
+  id: string;
+  project_id: string;
+  name: string;
+  summary: string;
+  prompt: string;
+  executor_id: string;
+  permission_mode: "read_only" | "workspace_write";
+  context: { resources?: ContextOption[] };
+  source_execution_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
 interface ContextOption {
   id: string;
   kind: "source" | "dataset" | "capability";
@@ -210,18 +223,19 @@ const nav = [
   ["overview", "本机工作台", LayoutDashboard],
   ["preprocess", "数据中心", ImageIcon],
   ["models", "能力中心", Boxes],
+  ["solutions", "策略库", Workflow],
 ] as const;
 const subNav: Record<View, string[]> = {
   overview: ["工作台"],
   preprocess: ["数据管理", "数据源", "数据同步", "数据集", "标注/编辑", "工具集"],
-  solutions: ["方案库", "新数据评估", "提示词", "实验记录"],
+  solutions: ["策略库"],
   models: ["能力列表", "接入与适配", "版本与配置", "调度记录"],
   postprocess: ["结果资产", "人工复核", "收纳规则", "导出任务"],
 };
 const viewDescriptions: Record<View, string> = {
   overview: "本地项目数据与能力的一体化工作区",
   preprocess: "数据来源、标准化信息与处理资产",
-  solutions: "数据处理策略与评估方案",
+  solutions: "固化流程与默认资源，反复生成可执行任务",
   models: "模型、算法、脚本、工具与服务",
   postprocess: "处理结果、复核与导出任务",
 };
@@ -384,12 +398,7 @@ export function App() {
             openCapabilities={() => { setView("models"); setSubPage(0); }}
           />}
         {view === "preprocess" && <ImageDataCenter page={subPage} />}
-        {view === "solutions" &&
-          (subPage < 2 ? (
-            <Solutions />
-          ) : (
-            <Reserved title={subNav[view][subPage]} />
-          ))}
+        {view === "solutions" && <StrategyLibrary openWorkspace={() => { setView("overview"); setSubPage(0); }} />}
         {view === "models" &&
           (subPage < 2 ? (
             <CapabilityCenter page={subPage} />
@@ -721,6 +730,73 @@ function LocalWorkspace({
       {projectPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProjectPicker(false); }}><section className="context-picker project-picker"><header><span><FolderTree size={18} /><div><b>添加本地项目</b><small>项目目录是 Agent 的固定工作范围，默认使用目录名</small></div></span><button onClick={() => setProjectPicker(false)}><X size={15} /></button></header><div className="project-fields"><label><span>项目名称（可选）</span><input value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder={projectPath ? projectPath.split(/[\\/]/).filter(Boolean).at(-1) : "默认使用目录名称"} /></label><label><span>项目目录</span><input value={projectPath} onChange={(event) => setProjectPath(event.target.value)} placeholder="选择或输入本地目录" /></label></div><nav><button disabled={!projectParent} onClick={() => projectParent && browseProjectDirectory(projectParent)}><ChevronLeft size={13} />上一级</button><button onClick={() => browseProjectDirectory()}><HardDrive size={13} />磁盘</button></nav><div className="project-directory-list">{!projectPath ? projectRoots.map((root) => <button onClick={() => browseProjectDirectory(root)} key={root}><HardDrive size={14} /><span>{root}</span><ChevronRight size={13} /></button>) : projectDirectories.length ? projectDirectories.map((entry) => <button onClick={() => browseProjectDirectory(entry.path)} key={entry.path}><Folder size={14} /><span>{entry.name}</span><ChevronRight size={13} /></button>) : <p>当前目录没有可见子目录，可直接添加此目录</p>}</div><footer><code>{projectPath || "请选择项目目录"}</code><button disabled={!projectPath} onClick={registerProject}>添加项目</button></footer></section></div>}
     </div>
   );
+}
+
+function StrategyLibrary({ openWorkspace }: { openWorkspace: () => void }) {
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [strategies, setStrategies] = useState<StrategyInfo[]>([]);
+  const [projectId, setProjectId] = useState("");
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [form, setForm] = useState({ name: "", summary: "", prompt: "", executor_id: "codex", permission_mode: "read_only" as "read_only" | "workspace_write" });
+  const loadStrategies = (activeProjectId = projectId) => fetch(`/api/strategies${activeProjectId ? `?project_id=${encodeURIComponent(activeProjectId)}` : ""}`).then(async (response) => {
+    const payload = await response.json().catch(() => ({})) as { items?: StrategyInfo[]; detail?: string };
+    if (!response.ok) throw new Error(payload.detail || "策略读取失败");
+    setStrategies(payload.items || []);
+  });
+  useEffect(() => {
+    fetch("/api/projects").then((response) => response.json()).then((payload: { items: ProjectInfo[] }) => {
+      setProjects(payload.items || []);
+      const first = payload.items?.[0]?.id || "";
+      setProjectId(first);
+      return loadStrategies(first);
+    }).catch(() => setMessage("策略与项目读取失败"));
+  }, []);
+  async function createStrategy() {
+    if (!projectId || !form.name.trim() || !form.prompt.trim()) return;
+    setBusy(true); setMessage("");
+    const project = projects.find((item) => item.id === projectId);
+    const response = await fetch("/api/strategies", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...form, project_id: projectId, context: project?.context || { resources: [] } }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) { setMessage(payload.detail || "策略保存失败"); setBusy(false); return; }
+    setForm({ name: "", summary: "", prompt: "", executor_id: "codex", permission_mode: "read_only" });
+    setOpen(false); setMessage("策略已保存，可随时再次生成任务"); await loadStrategies(projectId); setBusy(false);
+  }
+  async function instantiate(strategy: StrategyInfo) {
+    setBusy(true); setMessage("正在按策略生成任务草稿...");
+    const response = await fetch(`/api/strategies/${strategy.id}/instantiate`, { method: "POST" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); setMessage(payload.detail || "任务草稿生成失败"); setBusy(false); return; }
+    setMessage("已生成任务草稿"); setBusy(false); openWorkspace();
+  }
+  async function remove(strategy: StrategyInfo) {
+    if (!window.confirm(`确定删除策略“${strategy.name}”？已生成的任务记录不会删除。`)) return;
+    await fetch(`/api/strategies/${strategy.id}`, { method: "DELETE" });
+    await loadStrategies(projectId);
+  }
+  const activeProject = projects.find((item) => item.id === projectId);
+  return <div className="strategy-page">
+    <section className="strategy-hero"><div><small>REPEATABLE AGENT RECIPE</small><h2>策略库</h2><p>把已经验证的大致流程、默认资源和执行权限固化下来。每次使用都会生成新的任务草稿，策略本身保持稳定。</p></div><button className="btn primary" onClick={() => setOpen(true)}><Plus size={14} />创建策略</button></section>
+    <section className="strategy-toolbar"><label><FolderTree size={14} /><span>当前项目</span><select value={projectId} onChange={(event) => { setProjectId(event.target.value); loadStrategies(event.target.value); }}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select></label><span>{activeProject?.path || "尚未配置项目"}</span><em>{strategies.length} 个策略</em></section>
+    {message && <div className="strategy-message"><CircleCheck size={14} />{message}</div>}
+    <div className="strategy-grid">{strategies.map((strategy) => <article key={strategy.id}>
+      <header><i><Workflow size={18} /></i><span><small>{strategy.executor_id} · {strategy.permission_mode === "workspace_write" ? "允许修改" : "只读分析"}</small><h3>{strategy.name}</h3></span><button title="删除策略" onClick={() => remove(strategy)}><Trash2 size={13} /></button></header>
+      <p>{strategy.summary || "已固化流程，可按相同资源配置重复生成任务。"}</p>
+      <div className="strategy-prompt"><small>核心流程</small><span>{strategy.prompt}</span></div>
+      <footer><span><Database size={12} />{strategy.context?.resources?.filter((item) => item.kind !== "capability").length || 0} 数据</span><span><Boxes size={12} />{strategy.context?.resources?.filter((item) => item.kind === "capability").length || 0} 能力</span><button disabled={busy} onClick={() => instantiate(strategy)}><Play size={12} />生成任务草稿</button></footer>
+    </article>)}{!strategies.length && <section className="strategy-empty"><Workflow size={24} /><b>当前项目还没有策略</b><span>先固化一个常用流程，之后可以不限次数生成独立任务。</span><button className="btn primary" onClick={() => setOpen(true)}><Plus size={13} />创建第一个策略</button></section>}</div>
+    {open && <div className="import-backdrop" onMouseDown={() => setOpen(false)}><section className="strategy-editor" onMouseDown={(event) => event.stopPropagation()}><header><span><small>新建稳定执行配方</small><h2>创建策略</h2><p>先固化必要信息；每次运行前仍可在工作台调整任务草稿。</p></span><button onClick={() => setOpen(false)}><X size={16} /></button></header><div>
+      <label><span>策略名称</span><input value={form.name} onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} placeholder="例如：geometry 参数优化" /></label>
+      <label><span>管理说明（可选）</span><input value={form.summary} onChange={(event) => setForm((current) => ({ ...current, summary: event.target.value }))} placeholder="说明适用场景，便于后续查找" /></label>
+      <label className="wide"><span>核心流程</span><textarea rows={8} value={form.prompt} onChange={(event) => setForm((current) => ({ ...current, prompt: event.target.value }))} placeholder="描述需要反复执行的步骤、判断依据、测试方式与预期产出。" /></label>
+      <label><span>默认执行器</span><select value={form.executor_id} onChange={(event) => setForm((current) => ({ ...current, executor_id: event.target.value }))}><option value="codex">Codex CLI</option><option value="claude">Claude Code</option></select></label>
+      <label><span>默认权限</span><select value={form.permission_mode} onChange={(event) => setForm((current) => ({ ...current, permission_mode: event.target.value as "read_only" | "workspace_write" }))}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></label>
+      <aside><Database size={14} /><span><b>自动继承项目默认资源</b><small>{activeProject?.context?.resources?.length || 0} 项数据或能力引用；生成草稿后仍可单独调整。</small></span></aside>
+    </div><footer><button className="btn" onClick={() => setOpen(false)}>取消</button><button className="btn primary" disabled={busy || !form.name.trim() || !form.prompt.trim()} onClick={createStrategy}>{busy ? "保存中..." : "保存策略"}</button></footer></section></div>}
+  </div>;
 }
 
 function Overview({

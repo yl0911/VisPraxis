@@ -101,6 +101,16 @@ class ExecutionStore:
             if "context_json" not in project_columns:
                 connection.execute("ALTER TABLE projects ADD COLUMN context_json TEXT NOT NULL DEFAULT '{}'")
             connection.execute(
+                """CREATE TABLE IF NOT EXISTS strategies (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL,
+                    executor_id TEXT NOT NULL, permission_mode TEXT NOT NULL DEFAULT 'read_only',
+                    context_json TEXT NOT NULL DEFAULT '{}', source_execution_id TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    FOREIGN KEY(project_id) REFERENCES projects(id)
+                )"""
+            )
+            connection.execute(
                 """UPDATE executions SET project_id = (
                     SELECT projects.id FROM projects WHERE projects.path = executions.workspace
                 ) WHERE project_id IS NULL AND EXISTS (
@@ -167,6 +177,73 @@ class ExecutionStore:
         with self._connect() as connection:
             connection.execute("UPDATE projects SET context_json = ? WHERE id = ?", (context_json, project_id))
         return self.get_project(project_id)
+
+    @staticmethod
+    def _strategy_record(row: sqlite3.Row) -> dict[str, object]:
+        item = dict(row)
+        raw_context = item.pop("context_json", "{}")
+        try:
+            item["context"] = json.loads(str(raw_context or "{}"))
+        except json.JSONDecodeError:
+            item["context"] = {}
+        return item
+
+    def list_strategies(self, project_id: str | None = None) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            if project_id:
+                rows = connection.execute(
+                    "SELECT * FROM strategies WHERE project_id = ? ORDER BY updated_at DESC", (project_id,),
+                ).fetchall()
+            else:
+                rows = connection.execute("SELECT * FROM strategies ORDER BY updated_at DESC").fetchall()
+        return [self._strategy_record(row) for row in rows]
+
+    def get_strategy(self, strategy_id: str) -> dict[str, object]:
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
+        if not row:
+            raise KeyError(strategy_id)
+        return self._strategy_record(row)
+
+    def create_strategy(self, project_id: str, name: str, prompt: str, summary: str = "", executor_id: str = "codex", permission_mode: str = "read_only", context: dict[str, object] | None = None, source_execution_id: str | None = None) -> dict[str, object]:
+        self.get_project(project_id)
+        name, prompt, summary = name.strip(), prompt.strip(), summary.strip()
+        if not name:
+            raise ValueError("策略名称不能为空")
+        if not prompt:
+            raise ValueError("策略流程不能为空")
+        if executor_id not in EXECUTOR_BY_ID:
+            raise ValueError("未知执行器")
+        if permission_mode not in {"read_only", "workspace_write"}:
+            raise ValueError("未知权限模式")
+        context_json = json.dumps(context or {}, ensure_ascii=False)
+        if len(context_json) > 50_000:
+            raise ValueError("策略资源上下文过大")
+        if source_execution_id:
+            source = self.get(source_execution_id)
+            if source.get("project_id") != project_id:
+                raise ValueError("来源任务不属于当前项目")
+        strategy_id, now = uuid4().hex, _now()
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO strategies (id,project_id,name,summary,prompt,executor_id,permission_mode,context_json,source_execution_id,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (strategy_id, project_id, name, summary, prompt, executor_id, permission_mode, context_json, source_execution_id, now, now),
+            )
+        return self.get_strategy(strategy_id)
+
+    def delete_strategy(self, strategy_id: str) -> None:
+        self.get_strategy(strategy_id)
+        with self._connect() as connection:
+            connection.execute("DELETE FROM strategies WHERE id = ?", (strategy_id,))
+
+    def instantiate_strategy(self, strategy_id: str) -> dict[str, object]:
+        strategy = self.get_strategy(strategy_id)
+        return self.create(
+            str(strategy["prompt"]), str(strategy["executor_id"]), permission_mode=str(strategy["permission_mode"]),
+            context=strategy.get("context") if isinstance(strategy.get("context"), dict) else {},
+            project_id=str(strategy["project_id"]),
+        )
 
     def create(self, prompt: str, executor_id: str, workspace: str | None = None, permission_mode: str = "read_only", context: dict[str, object] | None = None, project_id: str | None = None, parent_execution_id: str | None = None) -> dict[str, object]:
         prompt = prompt.strip()

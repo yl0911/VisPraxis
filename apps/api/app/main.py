@@ -112,6 +112,17 @@ class ExecutionFileReviewUpdate(BaseModel):
     status: str
 
 
+class StrategyCreate(BaseModel):
+    project_id: str
+    name: str
+    summary: str = ""
+    prompt: str
+    executor_id: str = "codex"
+    permission_mode: str = "read_only"
+    context: dict[str, object] = Field(default_factory=dict)
+    source_execution_id: str | None = None
+
+
 @app.get("/api/projects")
 def projects_catalog():
     projects = execution_store.list_projects()
@@ -136,6 +147,43 @@ def update_project_context(project_id: str, payload: ProjectContextUpdate):
         raise HTTPException(status_code=404, detail="项目不存在") from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/strategies")
+def strategies_catalog(project_id: str | None = None):
+    return {"items": execution_store.list_strategies(project_id)}
+
+
+@app.post("/api/strategies", status_code=201)
+def create_strategy(payload: StrategyCreate):
+    try:
+        return execution_store.create_strategy(
+            payload.project_id, payload.name, payload.prompt, payload.summary, payload.executor_id,
+            payload.permission_mode, payload.context, payload.source_execution_id,
+        )
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="项目或来源任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/strategies/{strategy_id}/instantiate", status_code=201)
+def instantiate_strategy(strategy_id: str):
+    try:
+        return execution_store.instantiate_strategy(strategy_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="策略不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.delete("/api/strategies/{strategy_id}", status_code=204)
+def remove_strategy(strategy_id: str):
+    try:
+        execution_store.delete_strategy(strategy_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="策略不存在") from error
+    return Response(status_code=204)
 
 
 @app.get("/api/executions")

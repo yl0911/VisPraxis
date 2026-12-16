@@ -113,6 +113,33 @@ def test_projects_bind_and_filter_executions(tmp_path):
     assert families[0]["version_ids"] == [task["id"], repeated["id"]]
 
 
+def test_strategy_preserves_recipe_and_creates_repeatable_drafts(tmp_path):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    project_root = tmp_path / "geometry"
+    project_root.mkdir()
+    project = store.create_project(str(project_root))
+    context = {"resources": [{"id": "dataset:geometry", "kind": "dataset", "name": "geometry"}]}
+
+    strategy = store.create_strategy(
+        project["id"], "geometry 参数优化", "分析最新失败样本并调整参数", "复用稳定的数据分析流程",
+        "codex", "workspace_write", context,
+    )
+    first = store.instantiate_strategy(strategy["id"])
+    second = store.instantiate_strategy(strategy["id"])
+
+    assert strategy["context"] == context
+    assert strategy["summary"] == "复用稳定的数据分析流程"
+    assert first["status"] == second["status"] == "draft"
+    assert first["id"] != second["id"]
+    assert first["prompt"] == second["prompt"] == strategy["prompt"]
+    assert first["permission_mode"] == "workspace_write"
+    assert first["context"] == context
+    assert [item["id"] for item in store.list_strategies(project["id"])] == [strategy["id"]]
+
+    store.delete_strategy(strategy["id"])
+    assert store.list_strategies(project["id"]) == []
+
+
 def test_execution_store_rejects_unknown_executor(tmp_path):
     store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
 
