@@ -7,5 +7,7 @@ dist/
 __pycache__/
 *.py[cod]
 apps/api/data/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
 .DS_Store
 

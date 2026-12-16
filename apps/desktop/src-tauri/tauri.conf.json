@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "VisPraxis",
+  "version": "0.1.0",
+  "identifier": "com.vispraxis.desktop",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../../.. run dev",
+    "beforeBuildCommand": "npm --prefix ../../.. run build -w @vispraxis/web",
+    "devUrl": "http://127.0.0.1:5173",
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "视抉 VisPraxis",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1080,
+        "minHeight": 720,
+        "center": true,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

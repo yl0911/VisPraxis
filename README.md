@@ -145,7 +145,7 @@ GitHub 仓库或本地目录接入时，分析优先读取启动文件、CLI、�
 | 数据中心 | 可用 | 本地目录索引、层级分析、同步、浏览和标注 |
 | 能力中心 | 可用 | GitHub/目录分析、审核、分类、编辑和发布 |
 | 远程数据源 | 部分实现 | OSS、MinIO、Redis、MongoDB 当前主要保存配置 |
-| 桌面外壳 | 待接入 | 当前本机 UI 和 API 已可运行，Tauri 尚未初始化 |
+| 桌面外壳 | 已初始化 | Tauri 2 工程已接入现有 UI；待安装 Rust 并完成 Python API sidecar 打包 |
 | 问题与决策记录 | 可用 | 自动整理问题、证据、动作、验证和结论，并支持采用、拒绝与基准版本 |
 | 登录与云同步 | 不在当前范围 | 本地个人使用阶段不开发 |
 
@@ -174,7 +174,7 @@ React 19 + TypeScript + Vite
 | 执行产物 | JSONL、JSON、Git 状态和文件哈希 |
 | 标注 | Pascal VOC XML |
 | AI 分析 | OpenAI-compatible Chat Completions；支持 OpenRouter、DeepSeek 配置 |
-| 桌面方向 | Tauri 2，尚未接入 |
+| 桌面方向 | Tauri 2.13；开发模式复用本机 Vite 与 FastAPI |
 
 React 当前是桌面 App 的界面实现，不代表产品继续走传统 Web 平台路线。开发阶段仍通过本地浏览器检查 UI；桌面外壳接入后，用户只需启动 VisPraxis App。
 
@@ -190,7 +190,8 @@ VisPraxis/
 │   │   │   └── ...
 │   │   ├── tests/
 │   │   └── data/                 # 本地运行数据，Git 已忽略
-│   └── web/                      # 当前 App UI，后续作为桌面窗口内容
+│   ├── web/                      # 当前 App UI，后续作为桌面窗口内容
+│   └── desktop/                  # Tauri 2 桌面窗口与原生能力边界
 ├── packages/contracts/           # 前端共享 TypeScript 类型
 ├── docs/API.md
 └── README.md
@@ -204,6 +205,7 @@ VisPraxis/
 - npm 10+
 - Python 3.11+
 - 可选：Codex CLI、Claude Code
+- 桌面调试另需 Rust stable、Cargo 和 Windows WebView2/MSVC 构建工具
 
 ### 安装与启动
 
@@ -219,6 +221,14 @@ npm run dev
 - API：<http://127.0.0.1:4101/>
 - OpenAPI：<http://127.0.0.1:4101/docs>
 - 健康检查：<http://127.0.0.1:4101/health>
+
+安装 Rust 工具链后可启动桌面窗口：
+
+```powershell
+npm run desktop:dev
+```
+
+桌面开发命令会启动现有 FastAPI 与 Vite 服务，再由 Tauri 打开本地窗口。当前 `bundle.active=false`，因为生产版本还需要把 Python API 固化为 sidecar 并管理其启动、健康检查和退出。
 
 ### 构建与测试
 
@@ -256,7 +266,8 @@ Python 测试命令从 `apps/api` 目录运行。
 
 ## 下一阶段
 
-1. 安装 Rust 工具链并接入 Tauri 2，将本地 UI 与服务封装为桌面 App。
+1. 安装 Rust/MSVC 工具链并验证 Tauri 桌面窗口。
+2. 将 FastAPI 固化为本地 sidecar，补齐启动、健康检查、退出与生产打包。
 
 ## 命名
 

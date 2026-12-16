@@ -8,6 +8,8 @@
   ],
   "scripts": {
     "dev": "concurrently -n api,web -c green,cyan \"npm run dev -w @vispraxis/api\" \"npm run dev -w @vispraxis/web\"",
+    "desktop:dev": "npm run dev -w @vispraxis/desktop",
+    "desktop:build": "npm run build -w @vispraxis/desktop",
     "build": "npm run build -w @vispraxis/contracts && npm run build -w @vispraxis/api && npm run build -w @vispraxis/web",
     "typecheck": "npm run typecheck -ws --if-present"
   },
