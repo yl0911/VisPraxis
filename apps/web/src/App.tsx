@@ -89,7 +89,7 @@ interface ExecutionInfo {
   decision_note?: string;
   decided_at?: string | null;
   is_baseline?: boolean | number;
-  context?: { resources?: ContextOption[] };
+  context?: { resources?: ContextOption[]; strategy?: { id: string; name: string } };
 }
 interface ProjectInfo {
   id: string;
@@ -425,6 +425,9 @@ function LocalWorkspace({
   const [projectDirectories, setProjectDirectories] = useState<{ name: string; path: string }[]>([]);
   const [taskQuery, setTaskQuery] = useState("");
   const [taskFilter, setTaskFilter] = useState<"all" | "active" | "draft" | "completed" | "attention">("all");
+  const [leftPaneWidth, setLeftPaneWidth] = useState(260);
+  const [rightPaneWidth, setRightPaneWidth] = useState(280);
+  const [contextMode, setContextMode] = useState<"project" | "task">("project");
   const loadExecutions = (projectId = activeProjectId) => Promise.all([
     fetch(`/api/executions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`).then((response) => response.ok ? response.json() : Promise.reject()),
     projectId ? fetch(`/api/execution-families?project_id=${encodeURIComponent(projectId)}`).then((response) => response.ok ? response.json() : Promise.reject()) : Promise.resolve({ items: [] }),
@@ -547,7 +550,7 @@ function LocalWorkspace({
   };
   const switchProject = async (projectId: string) => {
     const project = projects.find((item) => item.id === projectId);
-    setActiveProjectId(projectId); setSelectedContexts(project?.context?.resources || []); setSelectedExecution(undefined); setExecutions([]); setExecutionFamilies([]);
+    setActiveProjectId(projectId); setSelectedContexts(project?.context?.resources || []); setSelectedExecution(undefined); setExecutions([]); setExecutionFamilies([]); setContextMode("project");
     await loadExecutions(projectId);
   };
   const changeExecution = async (execution: ExecutionInfo, action: "start" | "cancel") => {
@@ -623,19 +626,33 @@ function LocalWorkspace({
   const pickerSelectedContexts = contextPicker?.startsWith("draft-") ? draftResources : selectedContexts;
   const visibleContextOptions = contextOptions.filter((option) => (pickerIsCapability ? option.kind === "capability" : option.kind !== "capability") && (!contextSearch || `${option.name} ${option.summary} ${option.type || ""}`.toLowerCase().includes(contextSearch.toLowerCase())));
   const activeProject = projects.find((item) => item.id === activeProjectId);
+  const resizePane = (event: React.PointerEvent<HTMLDivElement>, side: "left" | "right") => {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = side === "left" ? leftPaneWidth : rightPaneWidth;
+    const move = (pointerEvent: PointerEvent) => {
+      const delta = pointerEvent.clientX - startX;
+      if (side === "left") setLeftPaneWidth(Math.min(380, Math.max(210, startWidth + delta)));
+      else setRightPaneWidth(Math.min(420, Math.max(230, startWidth - delta)));
+    };
+    const stop = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", stop); };
+    window.addEventListener("pointermove", move); window.addEventListener("pointerup", stop);
+  };
   return (
-    <div className="agent-workspace">
+    <div className="agent-workspace" style={{ "--left-pane": `${leftPaneWidth}px`, "--right-pane": `${rightPaneWidth}px` } as React.CSSProperties}>
       <aside className="agent-rail">
         <header><span><Bot size={18} /></span><div><b>本地任务</b><small>按项目持续保留上下文</small></div><button title="添加项目" onClick={() => { setProjectPicker(true); browseProjectDirectory(); }}><Plus size={15} /></button></header>
-        <div className="project-switch"><FolderTree size={13} /><select value={activeProjectId} onChange={(event) => switchProject(event.target.value)}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select><small>{activeProject?.git_branch || "本地目录"}</small></div>
+        <div className="project-switch"><FolderTree size={13} /><span>当前项目</span><select value={activeProjectId} onChange={(event) => switchProject(event.target.value)}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select><small>{activeProject?.git_branch || "本地目录"} · {executionFamilies.length} 个任务</small></div>
         <div className="task-browser-tools">
           <label><Search size={13} /><input value={taskQuery} onChange={(event) => setTaskQuery(event.target.value)} placeholder="检索任务" />{taskQuery && <button title="清空检索" onClick={() => setTaskQuery("")}><X size={11} /></button>}</label>
           <div>{taskFilterMeta.map((item) => <button className={taskFilter === item.id ? "active" : ""} onClick={() => setTaskFilter(item.id)} key={item.id}>{item.label}<em>{item.count}</em></button>)}</div>
         </div>
-        <button className={`task-session ${!currentExecution ? "active" : ""}`} onClick={() => setSelectedExecution(undefined)}><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
-        <div className="task-session-list">{visibleExecutionFamilies.map((family) => { const latest = executions.find((execution) => execution.id === family.latest_id); const active = !!selectedExecution && family.version_ids.includes(selectedExecution); return <div className={`task-session ${active ? "active" : ""}`} key={family.id}><button onClick={() => setSelectedExecution(family.latest_id)}><i className={family.latest_status} /><span><b>{family.title}</b><small>{family.executor_id} · {family.version_count} 个版本 · {family.baseline_version ? `基准 V${family.baseline_version}` : family.latest_status}</small></span></button>{latest?.status === "draft" && <button className="task-run" onClick={() => changeExecution(latest, "start")}><Play size={12} /></button>}{latest && ["starting", "running"].includes(latest.status) && <button className="task-run stop" onClick={() => changeExecution(latest, "cancel")}><X size={12} /></button>}</div>; })}{executionFamilies.length > 0 && visibleExecutionFamilies.length === 0 && <div className="task-browser-empty"><Search size={16} /><b>没有匹配任务</b><small>调整检索词或状态筛选</small></div>}</div>
+        <button className={`task-session ${!currentExecution ? "active" : ""}`} onClick={() => { setSelectedExecution(undefined); setContextMode("project"); }}><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
+        <div className="task-session-list">{visibleExecutionFamilies.map((family) => { const latest = executions.find((execution) => execution.id === family.latest_id); const active = !!selectedExecution && family.version_ids.includes(selectedExecution); return <div className={`task-session ${active ? "active" : ""}`} key={family.id}><button onClick={() => { setSelectedExecution(family.latest_id); setContextMode("task"); }}><i className={family.latest_status} /><span><b>{family.title}</b><small>{family.executor_id} · {family.version_count} 个版本 · {family.baseline_version ? `基准 V${family.baseline_version}` : family.latest_status}</small></span></button>{latest?.status === "draft" && <button className="task-run" onClick={() => changeExecution(latest, "start")}><Play size={12} /></button>}{latest && ["starting", "running"].includes(latest.status) && <button className="task-run stop" onClick={() => changeExecution(latest, "cancel")}><X size={12} /></button>}</div>; })}{executionFamilies.length > 0 && visibleExecutionFamilies.length === 0 && <div className="task-browser-empty"><Search size={16} /><b>没有匹配任务</b><small>调整检索词或状态筛选</small></div>}</div>
         <footer><span><HardDrive size={13} />所有记录仅保存在本机</span></footer>
       </aside>
+
+      <div className="pane-resizer" role="separator" aria-label="调整任务列表宽度" onPointerDown={(event) => resizePane(event, "left")} />
 
       <section className="agent-chat">
         <header>
@@ -656,7 +673,8 @@ function LocalWorkspace({
         {currentExecution && <div className="chat-drafts">
           {currentExecution.status !== "draft" && <article><span>你</span><p>{currentExecution.prompt}</p><small>{currentExecution.workspace}{currentExecution.parent_execution_id ? " · 由历史任务快照复用" : ""}</small></article>}
           {currentExecution.status === "draft" && <section className="draft-editor">
-            <header><span><FileCheck2 size={14} /><b>迭代草稿</b></span><small>{currentExecution.parent_execution_id ? "基于历史快照，可调整后运行" : "确认配置后运行"}</small></header>
+            <header><span><FileCheck2 size={14} /><b>{currentExecution.context?.strategy ? "策略任务草稿" : "任务草稿"}</b></span><small>{currentExecution.context?.strategy ? `来自策略：${currentExecution.context.strategy.name}` : currentExecution.parent_execution_id ? "基于历史任务复用" : "确认本次任务配置后运行"}</small></header>
+            <p className="draft-scope-note">这里配置的是一次执行任务，不会修改策略本身。需要固化流程时，请到策略库编辑或新建策略。</p>
             <textarea value={draftPrompt} onChange={(event) => setDraftPrompt(event.target.value)} />
             <div className="draft-resource-row">{draftResources.map((resource) => <span key={resource.id}>{resource.kind === "capability" ? <Boxes size={10} /> : <Database size={10} />}{resource.name}<button onClick={() => setDraftResources((items) => items.filter((item) => item.id !== resource.id))}><X size={9} /></button></span>)}</div>
             <footer><span><button onClick={() => openContextPicker("data", "draft")}><Database size={12} />数据</button><button onClick={() => openContextPicker("capability", "draft")}><Boxes size={12} />能力</button><select value={draftExecutor} onChange={(event) => setDraftExecutor(event.target.value)}>{executors.filter((executor) => executor.available).map((executor) => <option value={executor.id} key={executor.id}>{executor.name}</option>)}</select><select value={draftPermission} onChange={(event) => setDraftPermission(event.target.value as "read_only" | "workspace_write")}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></span><button onClick={() => saveDraft(currentExecution)}>保存草稿</button></footer>
@@ -674,13 +692,22 @@ function LocalWorkspace({
         </footer>
       </section>
 
+      <div className="pane-resizer right" role="separator" aria-label="调整信息面板宽度" onPointerDown={(event) => resizePane(event, "right")} />
+
       <aside className="workspace-context">
-        <header><b>项目资源</b><small>自动保存并用于下一任务</small></header>
-        <section className="project-context-card"><span><FolderTree size={15} />当前项目</span><strong>{activeProject?.name || "未选择"}</strong><small>{activeProject?.git_branch ? `Git · ${activeProject.git_branch}` : "本地项目目录"}</small><code>{activeProject?.path || "请添加项目"}</code></section>
-        <section><span><Database size={15} />标准数据</span><strong>{selectedContexts.filter((item) => item.kind !== "capability").length}</strong><small>已保存为项目默认资源</small><button onClick={openData}>查看数据中心</button></section>
-        <section><span><Boxes size={15} />能力与工具</span><strong>{selectedContexts.filter((item) => item.kind === "capability").length}</strong><small>已保存为项目默认资源</small><button onClick={openCapabilities}>查看能力中心</button></section>
-        {executionLineage.length > 1 && <section className="execution-lineage"><span><GitBranch size={15} />任务迭代链 · {executionLineage.length}</span><div>{executionLineage.map((item, index) => <button className={`${item.is_current ? "current" : ""} ${item.is_baseline ? "baseline" : ""}`} onClick={() => setSelectedExecution(item.id)} key={item.id}><i className={item.status} /> <b>V{index + 1}</b><small>{item.status} · 修改 {item.changed_count} · {item.is_baseline ? "当前基准" : item.decision_status === "accepted" ? "历史保留" : item.decision_status === "rejected" ? "不采用" : "待观察"}</small></button>)}</div>{executionComparison && <article className="version-comparison"><header><b>与上一版本对比</b><small>{executionComparison.parent.status} → {executionComparison.current.status}</small></header><div><span className={executionComparison.prompt_changed ? "changed" : ""}>提示词 {executionComparison.prompt_changed ? "已调整" : "未变化"}</span><span className={executionComparison.permission_changed ? "changed" : ""}>权限 {executionComparison.permission_changed ? "已调整" : "未变化"}</span><span className={executionComparison.executor_changed ? "changed" : ""}>执行器 {executionComparison.executor_changed ? "已调整" : "未变化"}</span></div><p>修改文件 {executionComparison.parent.changed_count} → {executionComparison.current.changed_count} · 退出码 {executionComparison.parent.exit_code ?? "-"} → {executionComparison.current.exit_code ?? "-"}</p>{(executionComparison.resources_added.length > 0 || executionComparison.resources_removed.length > 0) && <footer>{executionComparison.resources_added.map((item) => <em className="added" key={`add-${item.id}`}>+ {item.name}</em>)}{executionComparison.resources_removed.map((item) => <em className="removed" key={`remove-${item.id}`}>− {item.name}</em>)}</footer>}</article>}</section>}
-        <section className="parallel-slots"><span><Workflow size={15} />并行任务 · {runningCount}</span><div><i className={runningCount > 0 ? "busy" : "ready"} /><b>{runningCount > 0 ? "执行中" : "空闲"}</b><small>{runningCount > 0 ? `${runningCount} 个任务正在运行` : "尚无运行任务"}</small></div><div><i /><b>可并行</b><small>可分配其他 CLI</small></div></section>
+        <header className="context-mode-tabs"><button className={contextMode === "project" ? "active" : ""} onClick={() => setContextMode("project")}>项目</button><button className={contextMode === "task" ? "active" : ""} disabled={!currentExecution} onClick={() => setContextMode("task")}>当前任务</button></header>
+        {contextMode === "project" && <>
+          <section className="project-context-card"><span><FolderTree size={15} />当前项目</span><strong>{activeProject?.name || "未选择"}</strong><small>{activeProject?.git_branch ? `Git · ${activeProject.git_branch}` : "本地项目目录"}</small><code>{activeProject?.path || "请添加项目"}</code></section>
+          <section><span><Database size={15} />标准数据</span><strong>{selectedContexts.filter((item) => item.kind !== "capability").length}</strong><small>项目默认数据上下文</small><button onClick={openData}>查看数据中心</button></section>
+          <section><span><Boxes size={15} />能力与工具</span><strong>{selectedContexts.filter((item) => item.kind === "capability").length}</strong><small>项目默认能力上下文</small><button onClick={openCapabilities}>查看能力中心</button></section>
+          <section className="parallel-slots"><span><Workflow size={15} />项目运行状态</span><div><i className={runningCount > 0 ? "busy" : "ready"} /><b>{runningCount > 0 ? "执行中" : "空闲"}</b><small>{runningCount > 0 ? `${runningCount} 个任务正在运行` : "尚无运行任务"}</small></div></section>
+        </>}
+        {contextMode === "task" && currentExecution && <>
+          <section className="task-context-card"><span><Terminal size={15} />当前任务</span><strong>{currentExecution.title}</strong><small>{currentExecution.executor_id} · {currentExecution.permission_mode === "workspace_write" ? "允许修改" : "只读分析"} · {currentExecution.status}</small>{currentExecution.context?.strategy && <em>来自策略 · {currentExecution.context.strategy.name}</em>}</section>
+          <section><span><Database size={15} />本次数据</span><strong>{currentExecution.context?.resources?.filter((item) => item.kind !== "capability").length || 0}</strong><small>只影响当前任务快照</small></section>
+          <section><span><Boxes size={15} />本次能力</span><strong>{currentExecution.context?.resources?.filter((item) => item.kind === "capability").length || 0}</strong><small>只影响当前任务快照</small></section>
+          {executionLineage.length > 0 && <section className="execution-lineage"><span><GitBranch size={15} />任务迭代链 · {executionLineage.length}</span><div>{executionLineage.map((item, index) => <button className={`${item.is_current ? "current" : ""} ${item.is_baseline ? "baseline" : ""}`} onClick={() => setSelectedExecution(item.id)} key={item.id}><i className={item.status} /> <b>V{index + 1}</b><small>{item.status} · 修改 {item.changed_count} · {item.is_baseline ? "当前基准" : item.decision_status === "accepted" ? "历史保留" : item.decision_status === "rejected" ? "不采用" : "待观察"}</small></button>)}</div>{executionComparison && <article className="version-comparison"><header><b>与上一版本对比</b><small>{executionComparison.parent.status} → {executionComparison.current.status}</small></header><div><span className={executionComparison.prompt_changed ? "changed" : ""}>提示词 {executionComparison.prompt_changed ? "已调整" : "未变化"}</span><span className={executionComparison.permission_changed ? "changed" : ""}>权限 {executionComparison.permission_changed ? "已调整" : "未变化"}</span><span className={executionComparison.executor_changed ? "changed" : ""}>执行器 {executionComparison.executor_changed ? "已调整" : "未变化"}</span></div><p>修改文件 {executionComparison.parent.changed_count} → {executionComparison.current.changed_count} · 退出码 {executionComparison.parent.exit_code ?? "-"} → {executionComparison.current.exit_code ?? "-"}</p></article>}</section>}
+        </>}
       </aside>
       {contextPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setContextPicker(null); }}><section className="context-picker"><header><span>{pickerIsCapability ? <Boxes size={18} /> : <Database size={18} />}<div><b>{pickerIsCapability ? "添加能力上下文" : "添加数据上下文"}</b><small>{contextPicker.startsWith("draft-") ? "仅调整当前迭代草稿，不修改项目默认资源" : "保存为项目默认资源，用于后续新任务"}</small></div></span><button onClick={() => setContextPicker(null)}><X size={15} /></button></header><label><Search size={14} /><input value={contextSearch} onChange={(event) => setContextSearch(event.target.value)} placeholder="检索名称、说明或类型" /></label><div className="context-option-list">{!contextLoading && visibleContextOptions.map((option) => { const selected = pickerSelectedContexts.some((item) => item.id === option.id); return <button className={selected ? "selected" : ""} onClick={() => toggleContext(option)} key={option.id}><i>{option.kind === "capability" ? <Boxes size={15} /> : <Database size={15} />}</i><span><b>{option.name}</b><small>{option.kind === "capability" ? `${option.type || "能力"} · ${option.invocation || "未填写调用方式"}` : option.kind === "dataset" ? "标准数据集" : "原始数据源"}</small><p>{option.summary}</p></span><em>{selected ? <Check size={14} /> : <Plus size={14} />}</em></button>; })}{contextLoading && <p className="context-picker-empty">正在整理资源上下文…</p>}{!contextLoading && visibleContextOptions.length === 0 && <p className="context-picker-empty">没有匹配的资源</p>}</div><footer><span>已选择 <b>{pickerSelectedContexts.length}</b> 项</span><button onClick={() => setContextPicker(null)}>完成</button></footer></section></div>}
       {projectPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProjectPicker(false); }}><section className="context-picker project-picker"><header><span><FolderTree size={18} /><div><b>添加本地项目</b><small>项目目录是 Agent 的固定工作范围，默认使用目录名</small></div></span><button onClick={() => setProjectPicker(false)}><X size={15} /></button></header><div className="project-fields"><label><span>项目名称（可选）</span><input value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder={projectPath ? projectPath.split(/[\\/]/).filter(Boolean).at(-1) : "默认使用目录名称"} /></label><label><span>项目目录</span><input value={projectPath} onChange={(event) => setProjectPath(event.target.value)} placeholder="选择或输入本地目录" /></label></div><nav><button disabled={!projectParent} onClick={() => projectParent && browseProjectDirectory(projectParent)}><ChevronLeft size={13} />上一级</button><button onClick={() => browseProjectDirectory()}><HardDrive size={13} />磁盘</button></nav><div className="project-directory-list">{!projectPath ? projectRoots.map((root) => <button onClick={() => browseProjectDirectory(root)} key={root}><HardDrive size={14} /><span>{root}</span><ChevronRight size={13} /></button>) : projectDirectories.length ? projectDirectories.map((entry) => <button onClick={() => browseProjectDirectory(entry.path)} key={entry.path}><Folder size={14} /><span>{entry.name}</span><ChevronRight size={13} /></button>) : <p>当前目录没有可见子目录，可直接添加此目录</p>}</div><footer><code>{projectPath || "请选择项目目录"}</code><button disabled={!projectPath} onClick={registerProject}>添加项目</button></footer></section></div>}

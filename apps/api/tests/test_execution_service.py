@@ -133,7 +133,8 @@ def test_strategy_preserves_recipe_and_creates_repeatable_drafts(tmp_path):
     assert first["id"] != second["id"]
     assert first["prompt"] == second["prompt"] == strategy["prompt"]
     assert first["permission_mode"] == "workspace_write"
-    assert first["context"] == context
+    assert first["context"]["resources"] == context["resources"]
+    assert first["context"]["strategy"] == {"id": strategy["id"], "name": strategy["name"]}
     assert [item["id"] for item in store.list_strategies(project["id"])] == [strategy["id"]]
 
     store.delete_strategy(strategy["id"])

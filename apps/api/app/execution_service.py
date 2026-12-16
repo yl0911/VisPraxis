@@ -239,9 +239,11 @@ class ExecutionStore:
 
     def instantiate_strategy(self, strategy_id: str) -> dict[str, object]:
         strategy = self.get_strategy(strategy_id)
+        context = dict(strategy.get("context") if isinstance(strategy.get("context"), dict) else {})
+        context["strategy"] = {"id": strategy["id"], "name": strategy["name"]}
         return self.create(
             str(strategy["prompt"]), str(strategy["executor_id"]), permission_mode=str(strategy["permission_mode"]),
-            context=strategy.get("context") if isinstance(strategy.get("context"), dict) else {},
+            context=context,
             project_id=str(strategy["project_id"]),
         )
 
