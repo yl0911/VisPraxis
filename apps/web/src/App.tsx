@@ -458,6 +458,8 @@ function LocalWorkspace({
   const [projectRoots, setProjectRoots] = useState<string[]>([]);
   const [projectParent, setProjectParent] = useState<string | null>(null);
   const [projectDirectories, setProjectDirectories] = useState<{ name: string; path: string }[]>([]);
+  const [taskQuery, setTaskQuery] = useState("");
+  const [taskFilter, setTaskFilter] = useState<"all" | "active" | "draft" | "completed" | "attention">("all");
   const loadExecutions = (projectId = activeProjectId) => Promise.all([
     fetch(`/api/executions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`).then((response) => response.ok ? response.json() : Promise.reject()),
     projectId ? fetch(`/api/execution-families?project_id=${encodeURIComponent(projectId)}`).then((response) => response.ok ? response.json() : Promise.reject()) : Promise.resolve({ items: [] }),
@@ -636,6 +638,22 @@ function LocalWorkspace({
     setTaskMessage(status === "approved" ? "已标记文件通过" : status === "rejected" ? "已标记文件拒绝" : "已恢复为待审核");
   };
   const runningCount = executions.filter((item) => ["starting", "running", "stopping"].includes(item.status)).length;
+  const taskFilterMeta = [
+    { id: "all" as const, label: "全部", count: executionFamilies.length },
+    { id: "active" as const, label: "进行中", count: executionFamilies.filter((item) => item.running_count > 0).length },
+    { id: "draft" as const, label: "草稿", count: executionFamilies.filter((item) => item.latest_status === "draft").length },
+    { id: "completed" as const, label: "已完成", count: executionFamilies.filter((item) => item.latest_status === "completed").length },
+    { id: "attention" as const, label: "需关注", count: executionFamilies.filter((item) => ["failed", "cancelled", "interrupted"].includes(item.latest_status)).length },
+  ];
+  const visibleExecutionFamilies = executionFamilies.filter((family) => {
+    const queryMatched = !taskQuery.trim() || `${family.title} ${family.executor_id}`.toLowerCase().includes(taskQuery.trim().toLowerCase());
+    const statusMatched = taskFilter === "all"
+      || (taskFilter === "active" && family.running_count > 0)
+      || (taskFilter === "draft" && family.latest_status === "draft")
+      || (taskFilter === "completed" && family.latest_status === "completed")
+      || (taskFilter === "attention" && ["failed", "cancelled", "interrupted"].includes(family.latest_status));
+    return queryMatched && statusMatched;
+  });
   const pickerIsCapability = contextPicker?.endsWith("capability") ?? false;
   const pickerSelectedContexts = contextPicker?.startsWith("draft-") ? draftResources : selectedContexts;
   const visibleContextOptions = contextOptions.filter((option) => (pickerIsCapability ? option.kind === "capability" : option.kind !== "capability") && (!contextSearch || `${option.name} ${option.summary} ${option.type || ""}`.toLowerCase().includes(contextSearch.toLowerCase())));
@@ -645,8 +663,12 @@ function LocalWorkspace({
       <aside className="agent-rail">
         <header><span><Bot size={18} /></span><div><b>本地任务</b><small>按项目持续保留上下文</small></div><button title="添加项目" onClick={() => { setProjectPicker(true); browseProjectDirectory(); }}><Plus size={15} /></button></header>
         <div className="project-switch"><FolderTree size={13} /><select value={activeProjectId} onChange={(event) => switchProject(event.target.value)}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select><small>{activeProject?.git_branch || "本地目录"}</small></div>
+        <div className="task-browser-tools">
+          <label><Search size={13} /><input value={taskQuery} onChange={(event) => setTaskQuery(event.target.value)} placeholder="检索任务" />{taskQuery && <button title="清空检索" onClick={() => setTaskQuery("")}><X size={11} /></button>}</label>
+          <div>{taskFilterMeta.map((item) => <button className={taskFilter === item.id ? "active" : ""} onClick={() => setTaskFilter(item.id)} key={item.id}>{item.label}<em>{item.count}</em></button>)}</div>
+        </div>
         <button className={`task-session ${!currentExecution ? "active" : ""}`} onClick={() => setSelectedExecution(undefined)}><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
-        {executionFamilies.map((family) => { const latest = executions.find((execution) => execution.id === family.latest_id); const active = !!selectedExecution && family.version_ids.includes(selectedExecution); return <div className={`task-session ${active ? "active" : ""}`} key={family.id}><button onClick={() => setSelectedExecution(family.latest_id)}><i className={family.latest_status} /><span><b>{family.title}</b><small>{family.executor_id} · {family.version_count} 个版本 · {family.baseline_version ? `基准 V${family.baseline_version}` : family.latest_status}</small></span></button>{latest?.status === "draft" && <button className="task-run" onClick={() => changeExecution(latest, "start")}><Play size={12} /></button>}{latest && ["starting", "running"].includes(latest.status) && <button className="task-run stop" onClick={() => changeExecution(latest, "cancel")}><X size={12} /></button>}</div>; })}
+        <div className="task-session-list">{visibleExecutionFamilies.map((family) => { const latest = executions.find((execution) => execution.id === family.latest_id); const active = !!selectedExecution && family.version_ids.includes(selectedExecution); return <div className={`task-session ${active ? "active" : ""}`} key={family.id}><button onClick={() => setSelectedExecution(family.latest_id)}><i className={family.latest_status} /><span><b>{family.title}</b><small>{family.executor_id} · {family.version_count} 个版本 · {family.baseline_version ? `基准 V${family.baseline_version}` : family.latest_status}</small></span></button>{latest?.status === "draft" && <button className="task-run" onClick={() => changeExecution(latest, "start")}><Play size={12} /></button>}{latest && ["starting", "running"].includes(latest.status) && <button className="task-run stop" onClick={() => changeExecution(latest, "cancel")}><X size={12} /></button>}</div>; })}{executionFamilies.length > 0 && visibleExecutionFamilies.length === 0 && <div className="task-browser-empty"><Search size={16} /><b>没有匹配任务</b><small>调整检索词或状态筛选</small></div>}</div>
         <footer><span><HardDrive size={13} />所有记录仅保存在本机</span></footer>
       </aside>
 

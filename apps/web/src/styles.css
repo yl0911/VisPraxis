@@ -374,6 +374,21 @@ p {
 .project-switch { margin: 8px 8px 0; padding: 8px 9px; border: 1px solid #dce5df; border-radius: 7px; background: #fff; color: #47705a; display: grid; grid-template-columns: 17px minmax(0, 1fr); align-items: center; gap: 2px 6px; }
 .project-switch select { min-width: 0; border: 0; outline: 0; background: transparent; color: #34483c; font-size: 9px; font-weight: 600; }
 .project-switch small { grid-column: 2; color: #929b95; font-size: 7px; }
+.task-browser-tools { padding: 10px 8px 2px; display: grid; gap: 8px; }
+.task-browser-tools > label { height: 34px; padding: 0 9px; border: 1px solid #dce5df; border-radius: 7px; background: #fff; color: #879189; display: flex; align-items: center; gap: 6px; }
+.task-browser-tools > label:focus-within { border-color: #79a38a; box-shadow: 0 0 0 2px #e5f0e9; }
+.task-browser-tools input { min-width: 0; flex: 1; border: 0; outline: 0; background: transparent; color: #37463c; }
+.task-browser-tools > label button { width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: #f0f3f1; color: #6f7a72; display: grid; place-items: center; }
+.task-browser-tools > div { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.task-browser-tools > div::-webkit-scrollbar { display: none; }
+.task-browser-tools > div button { height: 27px; padding: 0 7px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #737e76; display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.task-browser-tools > div button:hover { background: #eef3ef; }
+.task-browser-tools > div button.active { border-color: #c9ddd0; background: #e8f2eb; color: #286c49; font-weight: 650; }
+.task-browser-tools > div em { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: rgba(64, 92, 72, .08); display: grid; place-items: center; font-size: 9px; font-style: normal; }
+.task-session-list { min-height: 0; flex: 1; padding-bottom: 8px; overflow-y: auto; }
+.task-browser-empty { min-height: 150px; padding: 26px 12px; color: #8b958e; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; }
+.task-browser-empty b { color: #59655d; font-size: 11px; }
+.task-browser-empty small { font-size: 10px; }
 .task-session {
   width: calc(100% - 16px);
   min-height: 54px;
@@ -396,8 +411,8 @@ p {
 .task-session button > i.failed { background: #c86161; }
 .task-session button > i.completed { background: #4e8e6a; }
 .task-session span { min-width: 0; display: grid; gap: 4px; }
-.task-session b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
-.task-session small { color: #929a94; font-size: 8px; }
+.task-session b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.task-session small { color: #929a94; font-size: 10px; line-height: 1.35; }
 .task-run { width: 25px; height: 25px; flex: 0 0 auto; padding: 0; border: 1px solid #c8d8ce; border-radius: 5px; background: #fff; color: #2f7753; display: grid; place-items: center; }
 .task-run.stop { color: #a14d4d; border-color: #e1caca; }
 .agent-rail > footer { margin-top: auto; padding: 12px; border-top: 1px solid var(--line); }
