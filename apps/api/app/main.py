@@ -237,6 +237,14 @@ def execution_comparison(execution_id: str):
         raise HTTPException(status_code=404, detail="任务或上一版本不存在") from error
 
 
+@app.get("/api/executions/{execution_id}/preflight")
+def execution_preflight(execution_id: str):
+    try:
+        return execution_store.preflight(execution_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+
+
 @app.get("/api/task-context/options")
 def task_context_options():
     sources = [

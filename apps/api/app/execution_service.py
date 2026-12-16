@@ -236,6 +236,43 @@ class ExecutionStore:
         )
         return updated
 
+    def preflight(self, execution_id: str) -> dict[str, object]:
+        record = self.get(execution_id)
+        workspace = Path(str(record["workspace"]))
+        definition = EXECUTOR_BY_ID.get(str(record["executor_id"]))
+        executable = shutil.which(definition.command) if definition else None
+        context = record.get("context")
+        resources = context.get("resources", []) if isinstance(context, dict) else []
+        missing_resources: list[dict[str, str]] = []
+        for item in resources if isinstance(resources, list) else []:
+            if not isinstance(item, dict):
+                continue
+            location = item.get("path") or item.get("source_location")
+            if not isinstance(location, str) or not location.strip():
+                continue
+            candidate = Path(location).expanduser()
+            if candidate.is_absolute() and not candidate.exists():
+                missing_resources.append({"id": str(item.get("id") or ""), "name": str(item.get("name") or location), "path": str(candidate)})
+        git_status = self._git_output(str(workspace), ["status", "--short"]) if workspace.is_dir() else ""
+        checks = [
+            {"id": "workspace", "label": "项目目录", "ok": workspace.is_dir(), "detail": str(workspace)},
+            {"id": "executor", "label": "Agent 执行器", "ok": executable is not None, "detail": executable or (definition.name if definition else "未知执行器")},
+            {"id": "resources", "label": "本地资源路径", "ok": not missing_resources, "detail": f"{len(resources) if isinstance(resources, list) else 0} 项资源 · {len(missing_resources)} 项缺失"},
+        ]
+        warnings: list[str] = []
+        if str(record.get("permission_mode")) == "workspace_write":
+            warnings.append("本任务允许 Agent 修改项目文件")
+        if git_status:
+            warnings.append(f"项目当前已有 {len(git_status.splitlines())} 项未提交改动")
+        return {
+            "execution_id": execution_id,
+            "ready": all(bool(item["ok"]) for item in checks),
+            "checks": checks,
+            "warnings": warnings,
+            "missing_resources": missing_resources,
+            "git_status": git_status,
+        }
+
     def update_decision(self, execution_id: str, status: str, note: str = "") -> dict[str, object]:
         record = self.get(execution_id)
         if status not in {"pending", "accepted", "rejected"}:
@@ -358,6 +395,10 @@ class ExecutionStore:
         record = self.get(execution_id)
         if record["status"] != "draft":
             raise ValueError("只有任务草稿可以启动")
+        preflight = self.preflight(execution_id)
+        if not preflight["ready"]:
+            failed = [str(item["label"]) for item in preflight["checks"] if not item["ok"]]
+            raise ValueError(f"运行前检查未通过：{'、'.join(failed)}")
         command = self._command(record)
         self._write_workspace_snapshot(record, "before.json")
         with self._connect() as connection:

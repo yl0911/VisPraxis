@@ -163,6 +163,13 @@ interface ExecutionComparison {
   parent: { status: string; exit_code?: number | null; changed_count: number; event_count: number; final_message: string };
   current: { status: string; exit_code?: number | null; changed_count: number; event_count: number; final_message: string };
 }
+interface ExecutionPreflight {
+  ready: boolean;
+  checks: { id: string; label: string; ok: boolean; detail: string }[];
+  warnings: string[];
+  missing_resources: { id: string; name: string; path: string }[];
+  git_status: string;
+}
 
 function executionEventText(event: unknown): string {
   if (!event || typeof event !== "object") return "";
@@ -420,6 +427,7 @@ function LocalWorkspace({
   const [executionLineage, setExecutionLineage] = useState<ExecutionLineageItem[]>([]);
   const [executionComparison, setExecutionComparison] = useState<ExecutionComparison | null>(null);
   const [detailRevision, setDetailRevision] = useState(0);
+  const [executionPreflight, setExecutionPreflight] = useState<ExecutionPreflight | null>(null);
   const [decisionNote, setDecisionNote] = useState("");
   const [contextOptions, setContextOptions] = useState<ContextOption[]>([]);
   const [contextLoading, setContextLoading] = useState(false);
@@ -475,6 +483,14 @@ function LocalWorkspace({
     setDraftPermission(currentExecution.permission_mode);
     setDraftResources(currentExecution.context?.resources || []);
   }, [currentExecution?.id]);
+  useEffect(() => {
+    if (!currentExecution || currentExecution.status !== "draft") { setExecutionPreflight(null); return; }
+    setExecutionPreflight(null);
+    fetch(`/api/executions/${currentExecution.id}/preflight`)
+      .then((response) => response.ok ? response.json() : Promise.reject())
+      .then((payload: ExecutionPreflight) => setExecutionPreflight(payload))
+      .catch(() => setTaskMessage("运行前检查失败"));
+  }, [currentExecution?.id, currentExecution?.status, detailRevision]);
   useEffect(() => {
     if (!selectedExecution) { setExecutionEvents([]); setExecutionResult(null); setExecutionLineage([]); setExecutionComparison(null); return; }
     const loadDetail = () => Promise.all([
@@ -630,7 +646,8 @@ function LocalWorkspace({
             <footer><span><button onClick={() => openContextPicker("data", "draft")}><Database size={12} />数据</button><button onClick={() => openContextPicker("capability", "draft")}><Boxes size={12} />能力</button><select value={draftExecutor} onChange={(event) => setDraftExecutor(event.target.value)}>{executors.filter((executor) => executor.available).map((executor) => <option value={executor.id} key={executor.id}>{executor.name}</option>)}</select><select value={draftPermission} onChange={(event) => setDraftPermission(event.target.value as "read_only" | "workspace_write")}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></span><button onClick={() => saveDraft(currentExecution)}>保存草稿</button></footer>
           </section>}
           {currentExecution.status !== "draft" && currentExecution.context?.resources && currentExecution.context.resources.length > 0 && <div className="execution-context-row">{currentExecution.context.resources.map((resource) => <span key={resource.id}>{resource.kind === "capability" ? <Boxes size={11} /> : <Database size={11} />}{resource.name}</span>)}</div>}
-          <div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿已准备" : `任务状态：${currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span>{currentExecution.status === "draft" && <button onClick={() => changeExecution(currentExecution, "start")}><Play size={12} />运行</button>}</div>
+          {currentExecution.status === "draft" && <section className={`preflight-card ${executionPreflight?.ready ? "ready" : "blocked"}`}><header><span>{executionPreflight?.ready ? <CircleCheck size={14} /> : <CircleAlert size={14} />}<b>运行前检查</b></span><em>{!executionPreflight ? "检查中" : executionPreflight.ready ? "可以运行" : "存在阻断项"}</em></header>{executionPreflight && <div>{executionPreflight.checks.map((check) => <span className={check.ok ? "ok" : "fail"} key={check.id}>{check.ok ? <Check size={11} /> : <XCircle size={11} />}<b>{check.label}</b><small>{check.detail}</small></span>)}</div>}{executionPreflight && executionPreflight.warnings.length > 0 && <footer>{executionPreflight.warnings.map((warning) => <span key={warning}><CircleAlert size={10} />{warning}</span>)}</footer>}</section>}
+          <div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿已准备" : `任务状态：${currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span>{currentExecution.status === "draft" && <button disabled={executionPreflight?.ready !== true} onClick={() => changeExecution(currentExecution, "start")}><Play size={12} />运行</button>}</div>
           {executionEvents.map((event, index) => { const text = executionEventText(event); return text ? <article className="agent-event" key={index}><span><Bot size={12} /></span><p>{text}</p></article> : null; })}
           {executionResult && <section className={`execution-result ${executionResult.status}`}><header><span><FileCheck2 size={15} /><b>执行结果</b>{!!currentExecution.is_baseline && <em>当前基准</em>}</span><div><em>{executionResult.status}</em><button onClick={() => duplicateExecution(currentExecution)}><RefreshCw size={11} />复用为新任务</button></div></header>{executionResult.final_message && <p>{executionResult.final_message}</p>}<div><span><small>事件</small><b>{executionResult.event_count}</b></span><span><small>本次修改</small><b>{executionResult.changed_by_execution?.length ?? executionResult.newly_changed_files.length}</b></span><span><small>退出码</small><b>{executionResult.exit_code ?? "-"}</b></span></div>{(executionResult.changed_by_execution || executionResult.newly_changed_files).length > 0 && <ul>{(executionResult.changed_by_execution || executionResult.newly_changed_files).map((file) => <li key={file}>{file}</li>)}</ul>}<div className="decision-record"><input value={decisionNote} onChange={(event) => setDecisionNote(event.target.value)} maxLength={500} placeholder="可选：记录采用或放弃原因" /><span><button className={currentExecution.decision_status === "pending" ? "active" : ""} onClick={() => updateDecision(currentExecution, "pending")}>待观察</button><button className={currentExecution.is_baseline ? "active accepted" : ""} onClick={() => updateDecision(currentExecution, "accepted")}><Check size={10} />设为基准</button><button className={currentExecution.decision_status === "rejected" ? "active rejected" : ""} onClick={() => updateDecision(currentExecution, "rejected")}><X size={10} />不采用</button></span></div></section>}
         </div>}

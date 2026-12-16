@@ -469,6 +469,7 @@ p {
 .execution-state b { color: #34433a; font-size: 9px; }
 .execution-state small { color: #909991; font-size: 8px; }
 .execution-state > button { height: 27px; padding: 0 9px; border: 0; border-radius: 5px; background: #286f4d; color: #fff; display: flex; align-items: center; gap: 5px; font-size: 8px; }
+.execution-state > button:disabled { background: #cbd5cf; cursor: not-allowed; }
 .execution-state.running { border-color: #b9d5c4; background: #f0f7f3; }
 .execution-state.failed { border-color: #e3c9c9; background: #fff7f7; }
 .execution-context-row { max-width: 78%; margin: 9px 0 0 31px; display: flex; flex-wrap: wrap; gap: 5px; }
@@ -488,6 +489,21 @@ p {
 .draft-editor > footer select { height: 27px; padding: 0 7px; border: 1px solid #d8e2db; border-radius: 5px; background: #fff; color: #66736a; font-size: 7px; }
 .draft-editor > footer button { display: flex; align-items: center; gap: 4px; }
 .draft-editor > footer > button { border-color: #347a56; background: #347a56; color: #fff; }
+.preflight-card { max-width: 88%; margin: 0 0 12px; padding: 10px 11px; border: 1px solid #e0caca; border-radius: 8px; background: #fffafa; display: grid; gap: 8px; }
+.preflight-card.ready { border-color: #c7decf; background: #f6fbf8; }
+.preflight-card > header { display: flex; align-items: center; justify-content: space-between; }
+.preflight-card > header span { color: #a05a54; display: flex; align-items: center; gap: 5px; }
+.preflight-card.ready > header span { color: #337451; }
+.preflight-card > header b { font-size: 8px; }
+.preflight-card > header em { color: #8a948d; font-size: 7px; font-style: normal; }
+.preflight-card > div { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+.preflight-card > div > span { min-width: 0; padding: 7px; border-radius: 5px; background: #fff; display: grid; grid-template-columns: 13px minmax(0, 1fr); gap: 2px 4px; }
+.preflight-card > div > span.ok { color: #397b57; }
+.preflight-card > div > span.fail { color: #a25454; }
+.preflight-card > div b { font-size: 7px; }
+.preflight-card > div small { grid-column: 2; color: #8b948e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 6px; }
+.preflight-card > footer { display: flex; flex-wrap: wrap; gap: 5px; }
+.preflight-card > footer span { padding: 4px 6px; border-radius: 4px; background: #fff0d9; color: #91661f; display: flex; align-items: center; gap: 4px; font-size: 7px; }
 .execution-result { max-width: 88%; margin: 18px 0 12px; padding: 14px; border: 1px solid #d8e4dc; border-radius: 8px; background: #f7faf8; }
 .execution-result > header { display: flex; align-items: center; justify-content: space-between; }
 .execution-result > header span { display: flex; align-items: center; gap: 6px; color: #306e50; }

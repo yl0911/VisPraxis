@@ -165,3 +165,27 @@ def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):
     assert "--approve-for-me" in store._command(writable)
     assert writable["context"]["resources"][0]["name"] == "geometry"
     assert "<vispraxis_context>" in store._command(writable)[-1]
+    preflight = store.preflight(writable["id"])
+    assert preflight["ready"] is True
+    assert preflight["warnings"] == ["本任务允许 Agent 修改项目文件"]
+
+
+def test_preflight_blocks_missing_local_resources(tmp_path, monkeypatch):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    monkeypatch.setattr(execution_service.shutil, "which", lambda command: f"C:/tools/{command}.exe")
+    task = store.create(
+        "inspect", "codex", str(tmp_path), context={
+            "resources": [{"id": "missing", "name": "缺失资源", "path": str(tmp_path / "missing")}]
+        },
+    )
+
+    preflight = store.preflight(task["id"])
+
+    assert preflight["ready"] is False
+    assert preflight["missing_resources"][0]["name"] == "缺失资源"
+    try:
+        store.start(task["id"])
+    except ValueError as error:
+        assert "本地资源路径" in str(error)
+    else:
+        raise AssertionError("missing resource should block execution")
