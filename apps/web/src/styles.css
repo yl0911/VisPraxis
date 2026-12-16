@@ -535,6 +535,11 @@ p {
 .change-evidence em.deleted { background: #f9e5e5; color: #9b4c4c; }
 .change-evidence code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #536057; font-size: 8px; }
 .change-evidence small { color: #9aa29c; font-size: 7px; }
+.file-review-actions { grid-column: 2 / -1; display: flex; gap: 4px; }
+.file-review-actions button { height: 22px; padding: 0 6px; border: 1px solid #dce3de; border-radius: 4px; background: #fff; color: #7c867f; display: flex; align-items: center; gap: 3px; font-size: 7px; }
+.file-review-actions button.active { background: #eef1ef; color: #576259; }
+.file-review-actions button.active.approved { border-color: #9ac2a8; background: #e7f4eb; color: #2e7550; }
+.file-review-actions button.active.rejected { border-color: #d5aaaa; background: #f9e8e8; color: #984e4e; }
 .diff-review { margin-top: 8px; border: 1px solid #dfe6e1; border-radius: 6px; background: #fff; overflow: hidden; }
 .diff-review summary { padding: 8px 9px; color: #476052; cursor: pointer; display: flex; align-items: center; justify-content: space-between; font-size: 8px; }
 .diff-review summary small { color: #929c95; font-size: 7px; }

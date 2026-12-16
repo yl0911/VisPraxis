@@ -312,6 +312,27 @@ class ExecutionStore:
             )
         return self.get(execution_id)
 
+    def update_file_review(self, execution_id: str, path: str, status: str) -> dict[str, object]:
+        if status not in {"pending", "approved", "rejected"}:
+            raise ValueError("未知文件审核状态")
+        result = self.result(execution_id)
+        if result is None:
+            raise ValueError("任务尚未生成执行结果")
+        details = result.get("change_details") or []
+        valid_paths = {str(item.get("path")) for item in details if isinstance(item, dict) and item.get("path")}
+        if path not in valid_paths:
+            raise ValueError("文件不属于本次任务改动")
+        reviews = result.get("file_reviews") if isinstance(result.get("file_reviews"), dict) else {}
+        reviews = dict(reviews)
+        if status == "pending":
+            reviews.pop(path, None)
+        else:
+            reviews[path] = {"status": status, "reviewed_at": _now()}
+        result["file_reviews"] = reviews
+        result_path = Path(str(self.get(execution_id)["log_path"])).parent / "result.json"
+        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        return result
+
     @staticmethod
     def _record(row: sqlite3.Row) -> dict[str, object]:
         item = dict(row)

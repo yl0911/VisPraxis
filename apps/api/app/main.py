@@ -107,6 +107,11 @@ class ExecutionDraftUpdate(BaseModel):
     context: dict[str, object] = Field(default_factory=dict)
 
 
+class ExecutionFileReviewUpdate(BaseModel):
+    path: str = Field(min_length=1, max_length=2048)
+    status: str
+
+
 @app.get("/api/projects")
 def projects_catalog():
     projects = execution_store.list_projects()
@@ -187,6 +192,16 @@ def retry_execution(execution_id: str):
 def update_execution_decision(execution_id: str, payload: ExecutionDecisionUpdate):
     try:
         return execution_store.update_decision(execution_id, payload.status, payload.note)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.put("/api/executions/{execution_id}/file-review")
+def update_execution_file_review(execution_id: str, payload: ExecutionFileReviewUpdate):
+    try:
+        return execution_store.update_file_review(execution_id, payload.path, payload.status)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="任务不存在") from error
     except ValueError as error:

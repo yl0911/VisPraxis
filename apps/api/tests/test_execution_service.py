@@ -228,6 +228,31 @@ def test_diff_patch_is_scoped_and_truncated(tmp_path, monkeypatch):
     assert str(result["diff_patch"]).endswith("…差异内容已截断…")
 
 
+def test_file_reviews_are_persisted_for_task_changes(tmp_path):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    task = store.create("review changes", "codex", str(tmp_path))
+    result_path = tmp_path / "executions" / task["id"] / "result.json"
+    result_path.write_text(execution_service.json.dumps({
+        "execution_id": task["id"],
+        "change_details": [{"path": "src/app.py", "kind": "modified"}],
+        "changed_by_execution": ["src/app.py"],
+        "file_reviews": {},
+    }), encoding="utf-8")
+
+    approved = store.update_file_review(task["id"], "src/app.py", "approved")
+    assert approved["file_reviews"]["src/app.py"]["status"] == "approved"
+    assert approved["file_reviews"]["src/app.py"]["reviewed_at"]
+    assert store.result(task["id"])["file_reviews"]["src/app.py"]["status"] == "approved"
+    pending = store.update_file_review(task["id"], "src/app.py", "pending")
+    assert pending["file_reviews"] == {}
+    try:
+        store.update_file_review(task["id"], "outside.py", "approved")
+    except ValueError as error:
+        assert "不属于本次任务改动" in str(error)
+    else:
+        raise AssertionError("unrelated files should not be reviewed")
+
+
 def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):
     store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
     monkeypatch.setattr(execution_service.shutil, "which", lambda command: f"C:/tools/{command}.exe")
