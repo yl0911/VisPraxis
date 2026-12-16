@@ -211,6 +211,23 @@ def test_change_details_classify_created_modified_and_deleted():
     ]
 
 
+def test_diff_patch_is_scoped_and_truncated(tmp_path, monkeypatch):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    calls = []
+
+    def fake_git_output(workspace, arguments):
+        calls.append((workspace, arguments))
+        return "x" * (execution_service.MAX_DIFF_PATCH_CHARS + 20)
+
+    monkeypatch.setattr(store, "_git_output", fake_git_output)
+    result = store._collect_diff_patch(str(tmp_path), ["src/app.py", "README.md"])
+
+    assert calls[0][1] == ["diff", "--no-ext-diff", "--unified=3", "--", "src/app.py", "README.md"]
+    assert result["diff_patch_truncated"] is True
+    assert result["diff_patch_file_count"] == 2
+    assert str(result["diff_patch"]).endswith("…差异内容已截断…")
+
+
 def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):
     store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
     monkeypatch.setattr(execution_service.shutil, "which", lambda command: f"C:/tools/{command}.exe")

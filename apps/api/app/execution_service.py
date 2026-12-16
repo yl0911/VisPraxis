@@ -32,6 +32,8 @@ EXECUTORS = (
     ExecutorDefinition("dsh", "DSH", "dsh", "通用本地 CLI Agent 执行器"),
 )
 EXECUTOR_BY_ID = {item.id: item for item in EXECUTORS}
+MAX_DIFF_PATCH_CHARS = 200_000
+MAX_DIFF_PATCH_FILES = 100
 
 
 def detect_executors() -> list[dict[str, object]]:
@@ -567,6 +569,7 @@ class ExecutionStore:
             "error": record["error"],
         }
         result["change_details"] = self._build_change_details(result)
+        result.update(self._collect_diff_patch(str(record["workspace"]), changed_by_execution))
         result["decision_record"] = self._build_decision_record(record, result)
         result_path = Path(str(record["log_path"])).parent / "result.json"
         result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -590,6 +593,21 @@ class ExecutionStore:
         if record["status"] in {"completed", "failed", "cancelled", "interrupted"}:
             return self._write_result(execution_id)
         return None
+
+    def _collect_diff_patch(self, workspace: str, paths: list[str]) -> dict[str, object]:
+        selected = paths[:MAX_DIFF_PATCH_FILES]
+        patch = self._git_output(
+            workspace,
+            ["diff", "--no-ext-diff", "--unified=3", "--", *selected],
+        ) if selected else ""
+        truncated = len(paths) > MAX_DIFF_PATCH_FILES or len(patch) > MAX_DIFF_PATCH_CHARS
+        if len(patch) > MAX_DIFF_PATCH_CHARS:
+            patch = patch[:MAX_DIFF_PATCH_CHARS].rstrip() + "\n…差异内容已截断…"
+        return {
+            "diff_patch": patch,
+            "diff_patch_truncated": truncated,
+            "diff_patch_file_count": len(selected),
+        }
 
     @staticmethod
     def _build_change_details(result: dict[str, object]) -> list[dict[str, object]]:

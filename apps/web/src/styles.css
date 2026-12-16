@@ -535,6 +535,11 @@ p {
 .change-evidence em.deleted { background: #f9e5e5; color: #9b4c4c; }
 .change-evidence code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #536057; font-size: 8px; }
 .change-evidence small { color: #9aa29c; font-size: 7px; }
+.diff-review { margin-top: 8px; border: 1px solid #dfe6e1; border-radius: 6px; background: #fff; overflow: hidden; }
+.diff-review summary { padding: 8px 9px; color: #476052; cursor: pointer; display: flex; align-items: center; justify-content: space-between; font-size: 8px; }
+.diff-review summary small { color: #929c95; font-size: 7px; }
+.diff-review > p { margin: 0; padding: 7px 9px; border-top: 1px solid #edf0ee; background: #fff8e9; color: #8a6a30; font-size: 7px; }
+.diff-review pre { max-height: 340px; margin: 0; padding: 10px; overflow: auto; border-top: 1px solid #edf0ee; background: #18221c; color: #dce8df; white-space: pre; font: 7px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .execution-result > .decision-record { margin-top: 11px; padding: 9px 0 0; border-top: 1px solid #e1e8e3; display: flex; align-items: center; gap: 8px; }
 .decision-record input { min-width: 0; height: 29px; flex: 1; padding: 0 8px; border: 1px solid #dce4df; border-radius: 5px; outline: 0; background: #fff; font-size: 8px; }
 .decision-record input:focus { border-color: #9dbda9; }
