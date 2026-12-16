@@ -32,7 +32,6 @@ import {
   LockKeyhole,
   MonitorCog,
   PackageCheck,
-  PanelLeftClose,
   Play,
   Plus,
   Radio,
@@ -273,7 +272,6 @@ export function App() {
   const [data, setData] = useState<Payload>();
   const [view, setView] = useState<View>("overview");
   const [subPage, setSubPage] = useState(0);
-  const [collapsed, setCollapsed] = useState(false);
   const [selectedId, setSelectedId] = useState<string>();
   const [filter, setFilter] = useState<PredictionStatus | "all">("all");
   const [search, setSearch] = useState("");
@@ -329,17 +327,9 @@ export function App() {
   const current = nav.find((x) => x[0] === view)!;
   const selected = data.images.find((x) => x.id === selectedId) ?? images[0];
   return (
-    <div className={`shell ${collapsed ? "collapsed" : ""}`}>
+    <div className="shell">
       <aside className="sidebar">
-        <div className="brand">
-          <b>VP</b>
-          {!collapsed && (
-            <span>
-              <strong>视抉</strong>
-              <small>VISPRAXIS</small>
-            </span>
-          )}
-        </div>
+        <div className="brand" title="VisPraxis 视抉"><b>VP</b></div>
         <nav>
           {nav.map(([id, label, Icon]) => (
             <button
@@ -351,21 +341,14 @@ export function App() {
               }}
               key={id}
               title={label}
+              aria-label={label}
             >
-              <Icon size={18} />
-              {!collapsed && label}
+              <Icon size={20} />
             </button>
           ))}
         </nav>
         <footer>
-          <button className={settingsOpen ? "active" : ""} onClick={() => setSettingsOpen(true)}>
-            <Settings size={18} />
-            {!collapsed && "系统设置"}
-          </button>
-          <button onClick={() => setCollapsed((v) => !v)}>
-            <PanelLeftClose size={18} />
-            {!collapsed && "收起侧栏"}
-          </button>
+          <button className={settingsOpen ? "active" : ""} onClick={() => setSettingsOpen(true)} title="系统设置" aria-label="系统设置"><Settings size={20} /></button>
         </footer>
       </aside>
       <main className="workspace">
