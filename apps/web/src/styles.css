@@ -379,6 +379,10 @@ p {
 .project-switch > span { color: #849087; font-size: 9px; }
 .project-switch select { grid-column: 2; min-width: 0; border: 0; outline: 0; background: transparent; color: #34483c; font-size: 11px; font-weight: 700; }
 .project-switch small { grid-column: 2; color: #929b95; font-size: 9px; }
+.project-resource-summary { margin: 6px 8px 0; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+.project-resource-summary button { min-width: 0; height: 32px; padding: 0 7px; border: 1px solid #dce5df; border-radius: 6px; background: #fff; color: #65736a; display: flex; align-items: center; justify-content: center; gap: 5px; }
+.project-resource-summary button:hover { border-color: #aac3b3; background: #f1f7f3; color: #2f7150; }
+.project-resource-summary b { color: #2f6f4e; }
 .pane-resizer { position: relative; z-index: 3; background: #f1f3f1; cursor: col-resize; touch-action: none; }
 .pane-resizer::after { width: 2px; height: 42px; position: absolute; left: 2px; top: 50%; border-radius: 2px; background: #c8d0ca; opacity: 0; transform: translateY(-50%); transition: opacity .15s; content: ""; }
 .pane-resizer:hover::after,
@@ -592,12 +596,24 @@ p {
 .send-task { width: 29px; height: 29px; border: 0; border-radius: 7px; background: #286f4d; color: #fff; display: grid; place-items: center; }
 .send-task:disabled { background: #d7ddd9; cursor: not-allowed; }
 .workspace-context > header { justify-content: space-between; }
-.context-mode-tabs { padding: 9px !important; gap: 5px !important; }
-.context-mode-tabs button { height: 30px; flex: 1; border: 0; border-radius: 5px; background: transparent; color: #78827b; font-size: 10px; }
-.context-mode-tabs button.active { background: #e5f0e8; color: #286d4a; font-weight: 700; }
-.context-mode-tabs button:disabled { opacity: .38; cursor: default; }
 .task-context-card > strong { font-size: 13px !important; line-height: 1.4; }
 .task-context-card > em { margin-top: 5px; padding: 4px 6px; border-radius: 4px; background: #e8f2eb; color: #327251; font-size: 9px; font-style: normal; }
+.task-context-empty { min-height: 220px; padding: 24px; color: #879189; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; }
+.task-context-empty b { color: #526057; font-size: 12px; }
+.task-context-empty small { max-width: 190px; font-size: 10px; line-height: 1.5; }
+.task-workflow ol { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 5px; }
+.task-workflow li { min-height: 43px; padding: 6px; border-radius: 5px; background: #f5f7f5; display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: center; gap: 2px 6px; }
+.task-workflow li > i { width: 21px; height: 21px; grid-row: 1 / 3; border-radius: 50%; background: #dfe5e1; color: #77827a; display: grid; place-items: center; font-size: 9px; font-style: normal; }
+.task-workflow li b { font-size: 10px; }
+.task-workflow li small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; }
+.task-workflow li.done > i { background: #dceee2; color: #2f7952; }
+.task-workflow li.current { background: #edf6f0; box-shadow: inset 3px 0 #4a9768; }
+.task-workflow li.current > i { background: #397b57; color: #fff; }
+.task-workflow li.failed { background: #fff3f2; }
+.task-workflow li.failed > i { background: #edd6d3; color: #a44e48; }
+.task-specific-resources > div { margin-top: 7px; display: flex; flex-wrap: wrap; gap: 4px; }
+.task-specific-resources em { padding: 4px 6px; border-radius: 4px; background: #edf3ef; color: #567064; display: flex; align-items: center; gap: 4px; font-size: 9px; font-style: normal; }
+.task-specific-resources > small { margin-top: 7px; }
 .workspace-context > section { margin: 10px 10px 0; padding: 13px; border: 1px solid var(--line); border-radius: 7px; background: #fff; display: grid; gap: 5px; }
 .workspace-context > section > span { color: #647069; display: flex; align-items: center; gap: 6px; font-size: 9px; }
 .workspace-context > section > strong { margin-top: 7px; color: #24392c; font-size: 22px; }
