@@ -62,7 +62,13 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
     assert decided["decision_status"] == "accepted"
     assert decided["decision_note"] == "结果符合预期"
     assert decided["decided_at"] is not None
+    assert decided["is_baseline"] == 1
     assert store.lineage(changed["id"])[-1]["decision_status"] == "accepted"
+    newer = store.duplicate(changed["id"])
+    promoted = store.update_decision(newer["id"], "accepted", "替换旧基准")
+    assert promoted["is_baseline"] == 1
+    assert store.get(changed["id"])["decision_status"] == "accepted"
+    assert store.get(changed["id"])["is_baseline"] == 0
 
 
 def test_projects_bind_and_filter_executions(tmp_path):

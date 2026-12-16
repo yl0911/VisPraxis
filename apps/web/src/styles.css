@@ -519,6 +519,7 @@ p {
 .execution-lineage > div { margin-top: 5px; display: grid; gap: 5px; }
 .execution-lineage > div > button { min-width: 0; padding: 7px 8px; border: 1px solid #e4e9e6; border-radius: 5px; background: #f8faf8; color: #667168; display: grid; grid-template-columns: 7px 24px minmax(0, 1fr); align-items: center; gap: 5px; text-align: left; }
 .execution-lineage > div > button.current { border-color: #9fc2ac; background: #edf6f0; color: #2f6f4d; }
+.execution-lineage > div > button.baseline { box-shadow: inset 3px 0 #4b9b69; }
 .execution-lineage button i { width: 7px; height: 7px; border-radius: 50%; background: #bfc7c1; }
 .execution-lineage button i.completed { background: #42a06b; }
 .execution-lineage button i.failed { background: #c96767; }

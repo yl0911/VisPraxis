@@ -86,6 +86,9 @@ class ExecutionStore:
                 connection.execute("ALTER TABLE executions ADD COLUMN decision_note TEXT NOT NULL DEFAULT ''")
             if "decided_at" not in columns:
                 connection.execute("ALTER TABLE executions ADD COLUMN decided_at TEXT")
+            if "is_baseline" not in columns:
+                connection.execute("ALTER TABLE executions ADD COLUMN is_baseline INTEGER NOT NULL DEFAULT 0")
+                connection.execute("UPDATE executions SET is_baseline = 1 WHERE decision_status = 'accepted'")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
@@ -206,7 +209,7 @@ class ExecutionStore:
         )
 
     def update_decision(self, execution_id: str, status: str, note: str = "") -> dict[str, object]:
-        self.get(execution_id)
+        record = self.get(execution_id)
         if status not in {"pending", "accepted", "rejected"}:
             raise ValueError("未知决策状态")
         note = note.strip()
@@ -214,9 +217,25 @@ class ExecutionStore:
             raise ValueError("决策说明不能超过 500 字")
         decided_at = _now() if status != "pending" or note else None
         with self._connect() as connection:
+            if status == "accepted":
+                root_id = execution_id
+                parent_id = record.get("parent_execution_id")
+                while parent_id:
+                    parent = self.get(str(parent_id))
+                    root_id = str(parent["id"])
+                    parent_id = parent.get("parent_execution_id")
+                connection.execute(
+                    """WITH RECURSIVE family(id) AS (
+                        SELECT id FROM executions WHERE id = ?
+                        UNION ALL
+                        SELECT executions.id FROM executions JOIN family
+                        ON executions.parent_execution_id = family.id
+                    ) UPDATE executions SET is_baseline = 0 WHERE id IN (SELECT id FROM family)""",
+                    (root_id,),
+                )
             connection.execute(
-                "UPDATE executions SET decision_status = ?, decision_note = ?, decided_at = ? WHERE id = ?",
-                (status, note, decided_at, execution_id),
+                "UPDATE executions SET decision_status = ?, decision_note = ?, decided_at = ?, is_baseline = ? WHERE id = ?",
+                (status, note, decided_at, 1 if status == "accepted" else 0, execution_id),
             )
         return self.get(execution_id)
 
@@ -481,6 +500,7 @@ class ExecutionStore:
                 "permission_mode": record.get("permission_mode"),
                 "resource_count": len(resources) if isinstance(resources, list) else 0,
                 "decision_status": record.get("decision_status") or "pending",
+                "is_baseline": bool(record.get("is_baseline")),
                 "exit_code": result.get("exit_code") if result else None,
                 "changed_count": len(result.get("changed_by_execution") or result.get("newly_changed_files") or []) if result else 0,
                 "is_current": record["id"] == execution_id,
