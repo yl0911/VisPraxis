@@ -36,6 +36,15 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
     assert duplicated["prompt"] == created["prompt"]
     assert duplicated["parent_execution_id"] == created["id"]
     assert duplicated["id"] != created["id"]
+    edited = store.update_draft(
+        duplicated["id"], "调整提示词", "claude", "workspace_write",
+        {"resources": [{"id": "dataset:geometry", "name": "geometry"}]},
+    )
+    assert edited["prompt"] == "调整提示词"
+    assert edited["executor_id"] == "claude"
+    assert edited["permission_mode"] == "workspace_write"
+    assert edited["context"]["resources"][0]["name"] == "geometry"
+    assert "调整提示词" in (tmp_path / "executions" / edited["id"] / "task.json").read_text(encoding="utf-8")
     lineage = store.lineage(duplicated["id"])
     assert [item["id"] for item in lineage] == [created["id"], duplicated["id"]]
     assert lineage[0]["is_current"] is False
@@ -46,8 +55,10 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
     comparison = store.comparison(duplicated["id"])
     assert comparison is not None
     assert comparison["parent_id"] == created["id"]
-    assert comparison["prompt_changed"] is False
-    assert comparison["resources_added"] == []
+    assert comparison["prompt_changed"] is True
+    assert comparison["executor_changed"] is True
+    assert comparison["permission_changed"] is True
+    assert comparison["resources_added"][0]["name"] == "geometry"
 
     changed = store.create(
         "调整后的任务", "codex", str(tmp_path), "workspace_write",
@@ -56,8 +67,9 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
     )
     changed_comparison = store.comparison(changed["id"])
     assert changed_comparison["prompt_changed"] is True
-    assert changed_comparison["permission_changed"] is True
-    assert changed_comparison["resources_added"][0]["name"] == "geometry"
+    assert changed_comparison["executor_changed"] is True
+    assert changed_comparison["permission_changed"] is False
+    assert changed_comparison["resources_added"] == []
     decided = store.update_decision(changed["id"], "accepted", "结果符合预期")
     assert decided["decision_status"] == "accepted"
     assert decided["decision_note"] == "结果符合预期"

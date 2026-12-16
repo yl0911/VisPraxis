@@ -208,6 +208,34 @@ class ExecutionStore:
             execution_id,
         )
 
+    def update_draft(self, execution_id: str, prompt: str, executor_id: str, permission_mode: str, context: dict[str, object]) -> dict[str, object]:
+        record = self.get(execution_id)
+        if record["status"] != "draft":
+            raise ValueError("只有任务草稿可以修改")
+        prompt = prompt.strip()
+        if not prompt:
+            raise ValueError("任务描述不能为空")
+        if executor_id not in EXECUTOR_BY_ID:
+            raise ValueError("未知执行器")
+        if permission_mode not in {"read_only", "workspace_write"}:
+            raise ValueError("未知权限模式")
+        context_json = json.dumps(context, ensure_ascii=False)
+        if len(context_json) > 50_000:
+            raise ValueError("任务上下文过大")
+        with self._connect() as connection:
+            connection.execute(
+                """UPDATE executions SET title = ?, prompt = ?, executor_id = ?,
+                permission_mode = ?, context_json = ? WHERE id = ?""",
+                (prompt.splitlines()[0][:80], prompt, executor_id, permission_mode, context_json, execution_id),
+            )
+        updated = self.get(execution_id)
+        snapshot_path = Path(str(updated["log_path"])).parent / "task.json"
+        snapshot_path.write_text(
+            json.dumps({key: value for key, value in updated.items() if key not in {"log_path"}}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return updated
+
     def update_decision(self, execution_id: str, status: str, note: str = "") -> dict[str, object]:
         record = self.get(execution_id)
         if status not in {"pending", "accepted", "rejected"}:

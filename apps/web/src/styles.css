@@ -473,6 +473,21 @@ p {
 .execution-state.failed { border-color: #e3c9c9; background: #fff7f7; }
 .execution-context-row { max-width: 78%; margin: 9px 0 0 31px; display: flex; flex-wrap: wrap; gap: 5px; }
 .execution-context-row > span { padding: 5px 7px; border-radius: 5px; background: #edf4f0; color: #496656; display: inline-flex; align-items: center; gap: 5px; font-size: 8px; }
+.draft-editor { max-width: 88%; margin: 0 0 12px; border: 1px solid #c9dbd0; border-radius: 9px; background: #fbfdfc; overflow: hidden; }
+.draft-editor > header { padding: 10px 11px; border-bottom: 1px solid #e4ebe6; display: flex; align-items: center; justify-content: space-between; }
+.draft-editor > header span { color: #347352; display: flex; align-items: center; gap: 6px; }
+.draft-editor > header b { font-size: 9px; }
+.draft-editor > header small { color: #8c9790; font-size: 7px; }
+.draft-editor > textarea { width: 100%; min-height: 105px; padding: 11px; border: 0; outline: 0; resize: vertical; background: #fff; color: #344239; font-family: inherit; font-size: 9px; line-height: 1.65; }
+.draft-resource-row { min-height: 8px; padding: 0 10px 7px; background: #fff; display: flex; flex-wrap: wrap; gap: 5px; }
+.draft-resource-row > span { padding: 5px 6px; border-radius: 5px; background: #edf4f0; color: #496656; display: inline-flex; align-items: center; gap: 4px; font-size: 7px; }
+.draft-resource-row button { width: 14px; height: 14px; padding: 0; border: 0; border-radius: 50%; background: #dbe9e0; color: #567060; display: grid; place-items: center; }
+.draft-editor > footer { padding: 8px 9px; border-top: 1px solid #e4ebe6; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.draft-editor > footer > span { display: flex; gap: 5px; }
+.draft-editor > footer button,
+.draft-editor > footer select { height: 27px; padding: 0 7px; border: 1px solid #d8e2db; border-radius: 5px; background: #fff; color: #66736a; font-size: 7px; }
+.draft-editor > footer button { display: flex; align-items: center; gap: 4px; }
+.draft-editor > footer > button { border-color: #347a56; background: #347a56; color: #fff; }
 .execution-result { max-width: 88%; margin: 18px 0 12px; padding: 14px; border: 1px solid #d8e4dc; border-radius: 8px; background: #f7faf8; }
 .execution-result > header { display: flex; align-items: center; justify-content: space-between; }
 .execution-result > header span { display: flex; align-items: center; gap: 6px; color: #306e50; }

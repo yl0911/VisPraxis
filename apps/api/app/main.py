@@ -100,6 +100,13 @@ class ExecutionDecisionUpdate(BaseModel):
     note: str = ""
 
 
+class ExecutionDraftUpdate(BaseModel):
+    prompt: str
+    executor_id: str
+    permission_mode: str = "read_only"
+    context: dict[str, object] = Field(default_factory=dict)
+
+
 @app.get("/api/projects")
 def projects_catalog():
     projects = execution_store.list_projects()
@@ -170,6 +177,18 @@ def duplicate_execution(execution_id: str):
 def update_execution_decision(execution_id: str, payload: ExecutionDecisionUpdate):
     try:
         return execution_store.update_decision(execution_id, payload.status, payload.note)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.put("/api/executions/{execution_id}/draft")
+def update_execution_draft(execution_id: str, payload: ExecutionDraftUpdate):
+    try:
+        return execution_store.update_draft(
+            execution_id, payload.prompt, payload.executor_id, payload.permission_mode, payload.context,
+        )
     except KeyError as error:
         raise HTTPException(status_code=404, detail="任务不存在") from error
     except ValueError as error:
