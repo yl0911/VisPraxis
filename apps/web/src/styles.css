@@ -97,7 +97,9 @@ p {
 }
 .workspace {
   min-width: 0;
-  padding: 0 18px 24px;
+  height: 100vh;
+  padding: 10px 12px;
+  overflow: hidden;
 }
 .topbar {
   height: 66px;
@@ -301,9 +303,9 @@ p {
 }
 
 .agent-workspace {
-  height: calc(100vh - 126px);
+  height: calc(100vh - 20px);
   min-height: 620px;
-  margin-top: 10px;
+  margin-top: 0;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: #fff;
@@ -311,6 +313,19 @@ p {
   display: grid;
   grid-template-columns: 260px minmax(460px, 1fr) 280px;
 }
+.section-layout { height: calc(100vh - 20px); border: 1px solid var(--line); border-radius: 9px; background: #fff; overflow: hidden; display: grid; grid-template-columns: 230px minmax(0, 1fr); }
+.section-navigation { min-width: 0; border-right: 1px solid var(--line); background: #f7f9f7; display: flex; flex-direction: column; }
+.section-navigation > header { min-height: 70px; padding: 14px; border-bottom: 1px solid var(--line); color: #327151; display: flex; align-items: center; gap: 9px; }
+.section-navigation > header > span { min-width: 0; display: grid; gap: 3px; }
+.section-navigation > header b { color: #2f3c34; font-size: 13px; }
+.section-navigation > header small { color: #879089; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.section-navigation > nav { padding: 8px; display: grid; gap: 3px; }
+.section-navigation > nav button { width: 100%; height: 40px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: #647069; display: flex; align-items: center; justify-content: space-between; text-align: left; }
+.section-navigation > nav button:hover { background: #edf2ee; }
+.section-navigation > nav button.active { background: #e5f0e8; color: #286c49; font-weight: 700; }
+.section-navigation > nav button svg { color: #a0aaa3; }
+.section-navigation > nav button.active svg { color: #4b8967; }
+.section-content { min-width: 0; padding: 0 16px 22px; overflow: auto; }
 .agent-rail,
 .workspace-context {
   min-width: 0;
@@ -4904,7 +4919,7 @@ body .shell textarea {
 .capability-taxonomy section b { padding-top: 3px; color: #303832; font-size: 8px; }
 .capability-taxonomy section span { display: flex; flex-wrap: wrap; gap: 4px; }
 .capability-taxonomy section em { padding: 3px 5px; border-radius: 3px; background: #f0f3f1; color: #68726b; font-size: 7px; font-style: normal; }
-.system-settings-page { padding: 16px; display: grid; grid-template-columns: 1fr 1fr; align-items: start; gap: 14px; }
+.system-settings-page { height: calc(100vh - 20px); padding: 6px; overflow: auto; display: grid; grid-template-columns: 1fr 1fr; align-items: start; gap: 14px; }
 .settings-message { grid-column: 1 / -1; min-height: 36px; padding: 0 11px; border: 1px solid #cfe0d4; border-radius: 6px; background: #f1f8f3; color: #34734f; display: flex; align-items: center; gap: 6px; font-size: 8px; }
 .settings-section { border: 1px solid var(--line); border-radius: 8px; background: #fff; overflow: hidden; }
 .settings-section > header { min-height: 92px; padding: 15px; border-bottom: 1px solid var(--line); display: flex; align-items: flex-start; gap: 10px; }
@@ -4932,6 +4947,10 @@ body .shell textarea {
 .ai-test-result.error { border: 1px solid #e7c8c4; background: #fff3f1; color: #a64d43; }
 .storage-settings-note { min-height: 32px; border: 1px solid #dce4de; border-radius: 5px; background: #f7f9f7; color: #78817a; display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 8px; }
 @media (max-width: 1050px) { .system-settings-page { grid-template-columns: 1fr; } }
+@media (max-width: 820px) {
+  .section-layout { grid-template-columns: 176px minmax(0, 1fr); }
+  .section-navigation > header small { display: none; }
+}
 @media (max-width: 650px) {
   .hierarchy-strip {
     align-items: stretch;
@@ -5009,7 +5028,7 @@ body .shell textarea {
   font-size: 8px;
 }
 
-.strategy-page { padding-top: 14px; display: grid; gap: 13px; }
+.strategy-page { height: calc(100vh - 20px); padding: 4px; overflow: auto; display: grid; align-content: start; gap: 13px; }
 .strategy-hero { min-height: 150px; padding: 24px 26px; border: 1px solid #d6e2da; border-radius: 11px; background: linear-gradient(120deg, #f7faf8, #eaf4ed); display: flex; align-items: center; justify-content: space-between; gap: 24px; }
 .strategy-hero > div { max-width: 720px; }
 .strategy-hero small { color: #347453; font-size: 10px; font-weight: 800; letter-spacing: .1em; }

@@ -324,7 +324,6 @@ export function App() {
         正在连接视觉数据中枢
       </main>
     );
-  const current = nav.find((x) => x[0] === view)!;
   const selected = data.images.find((x) => x.id === selectedId) ?? images[0];
   return (
     <div className="shell">
@@ -352,27 +351,6 @@ export function App() {
         </footer>
       </aside>
       <main className="workspace">
-        <header className="topbar">
-          <div>
-            <h1>{settingsOpen ? "系统设置" : current[1]}</h1>
-            <p>{settingsOpen ? "平台存储、AI 接入与运行参数" : viewDescriptions[view]}</p>
-          </div>
-          {!settingsOpen && <div className="desktop-runtime">
-            <span><i />本地服务已连接</span>
-            <b><MonitorCog size={15} />此电脑</b>
-          </div>}
-        </header>
-        {!settingsOpen && <nav className="subnav">
-          {subNav[view].map((label, i) => (
-            <button
-              className={subPage === i ? "active" : ""}
-              onClick={() => setSubPage(i)}
-              key={label}
-            >
-              {label}
-            </button>
-          ))}
-        </nav>}
         {settingsOpen ? <SystemSettings /> : <>
         {view === "overview" &&
           <LocalWorkspace
@@ -380,14 +358,9 @@ export function App() {
             openData={() => { setView("preprocess"); setSubPage(0); }}
             openCapabilities={() => { setView("models"); setSubPage(0); }}
           />}
-        {view === "preprocess" && <ImageDataCenter page={subPage} />}
+        {view === "preprocess" && <div className="section-layout"><aside className="section-navigation"><header><ImageIcon size={18} /><span><b>数据中心</b><small>{viewDescriptions.preprocess}</small></span></header><nav>{subNav.preprocess.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}><span>{label}</span><ChevronRight size={13} /></button>)}</nav></aside><section className="section-content"><ImageDataCenter page={subPage} /></section></div>}
         {view === "solutions" && <StrategyLibrary openWorkspace={() => { setView("overview"); setSubPage(0); }} />}
-        {view === "models" &&
-          (subPage < 2 ? (
-            <CapabilityCenter page={subPage} />
-          ) : (
-            <Reserved title={subNav[view][subPage]} />
-          ))}
+        {view === "models" && <div className="section-layout"><aside className="section-navigation"><header><Boxes size={18} /><span><b>能力中心</b><small>{viewDescriptions.models}</small></span></header><nav>{subNav.models.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}><span>{label}</span><ChevronRight size={13} /></button>)}</nav></aside><section className="section-content">{subPage < 2 ? <CapabilityCenter page={subPage} /> : <Reserved title={subNav.models[subPage]} />}</section></div>}
         {view === "postprocess" &&
           (subPage === 0 ? (
             <Postprocess />
