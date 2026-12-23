@@ -36,6 +36,10 @@ def test_execution_store_persists_drafts_and_events(tmp_path):
     assert duplicated["prompt"] == created["prompt"]
     assert duplicated["parent_execution_id"] == created["id"]
     assert duplicated["id"] != created["id"]
+    renamed = store.rename(duplicated["id"], "失败样本诊断")
+    assert renamed["title"] == "失败样本诊断"
+    assert store.get(created["id"])["title"] == "失败样本诊断"
+    assert store.families(str(created.get("project_id") or "")) == []
     edited = store.update_draft(
         duplicated["id"], "调整提示词", "claude", "workspace_write",
         {"resources": [{"id": "dataset:geometry", "name": "geometry"}]},
@@ -112,6 +116,10 @@ def test_projects_bind_and_filter_executions(tmp_path):
     assert families[0]["latest_id"] == repeated["id"]
     assert families[0]["version_ids"] == [task["id"], repeated["id"]]
 
+    store.delete_project(first["id"])
+    assert [item["id"] for item in store.list_projects()] == [second["id"]]
+    assert store.list(project_id=first["id"]) == []
+
 
 def test_strategy_preserves_recipe_and_creates_repeatable_drafts(tmp_path):
     store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
@@ -134,11 +142,76 @@ def test_strategy_preserves_recipe_and_creates_repeatable_drafts(tmp_path):
     assert first["prompt"] == second["prompt"] == strategy["prompt"]
     assert first["permission_mode"] == "workspace_write"
     assert first["context"]["resources"] == context["resources"]
-    assert first["context"]["strategy"] == {"id": strategy["id"], "name": strategy["name"]}
+    assert first["context"]["strategy"]["path"] == [strategy["name"]]
+    assert first["context"]["strategy"]["main_id"] == strategy["id"]
+    assert first["context"]["trigger"]["source"] == "manual_strategy"
+    assert second["parent_execution_id"] == first["id"]
     assert [item["id"] for item in store.list_strategies(project["id"])] == [strategy["id"]]
 
     store.delete_strategy(strategy["id"])
     assert store.list_strategies(project["id"]) == []
+
+
+def test_strategy_workflow_groups_children_and_special_methods(tmp_path):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    project_root = tmp_path / "geometry"
+    project_root.mkdir()
+    project = store.create_project(str(project_root))
+    main = store.create_strategy(
+        project["id"], "geometry", "分析图像任务并选择优化路径",
+        strategy_kind="main", method_summary="样本分析 → 参数调优 → 回归测试",
+        outputs=["代码参数", "测试报告"],
+    )
+    child = store.create_strategy(
+        project["id"], "matching shapes", "针对 question 分支优化",
+        parent_strategy_id=main["id"], strategy_kind="child", method_summary="轮廓与特征相似度",
+        outputs=["分支参数"],
+    )
+    special = store.create_strategy(
+        project["id"], "模型兜底", "纯算效果不足时准备训练数据",
+        parent_strategy_id=main["id"], strategy_kind="special", method_summary="自动标注与训练准备",
+        outputs=["训练数据", "模型评估"],
+    )
+
+    assert child["parent_strategy_id"] == main["id"]
+    assert special["strategy_kind"] == "special"
+    assert main["outputs"] == ["代码参数", "测试报告"]
+    assert {item["id"] for item in store.list_strategies(project["id"])} == {main["id"], child["id"], special["id"]}
+
+    child_task = store.instantiate_strategy(child["id"])
+    assert child_task["context"]["strategy"]["path"] == [main["name"], child["name"]]
+    assert child_task["context"]["strategy"]["main_id"] == main["id"]
+    assert "继承的主策略" in child_task["prompt"]
+    assert main["prompt"] in child_task["prompt"]
+
+    store.delete_strategy(main["id"])
+    assert store.list_strategies(project["id"]) == []
+
+
+def test_completed_strategy_task_can_be_learned_and_task_deleted(tmp_path):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    project_root = tmp_path / "geometry"
+    project_root.mkdir()
+    project = store.create_project(str(project_root))
+    strategy = store.create_strategy(project["id"], "geometry", "持续优化 geometry")
+    task = store.instantiate_strategy(strategy["id"])
+    with store._connect() as connection:
+        connection.execute("UPDATE executions SET status = 'completed' WHERE id = ?", (task["id"],))
+    result_path = tmp_path / "executions" / task["id"] / "result.json"
+    result_path.write_text(
+        '{"status":"completed","decision_record":{"problem":"匹配失败","evidence":["新数据"],"action":"调整阈值","validation":"回归通过","conclusion":"方案有效"}}',
+        encoding="utf-8",
+    )
+
+    learned = store.learn_strategy_from_execution(strategy["id"], task["id"])
+    repeated = store.instantiate_strategy(strategy["id"])
+
+    assert learned["learnings"][0]["conclusion"] == "方案有效"
+    assert "该策略已验证的历史记忆" in repeated["prompt"]
+    assert "调整阈值" in repeated["prompt"]
+    store.delete(task["id"])
+    assert not result_path.parent.exists()
+    assert store.get_strategy(strategy["id"])["learnings"] == []
 
 
 def test_execution_store_rejects_unknown_executor(tmp_path):
@@ -295,7 +368,7 @@ def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):
     assert "read-only" in store._command(readonly)
     assert "--approve-for-me" not in store._command(readonly)
     assert writable["permission_mode"] == "workspace_write"
-    assert "workspace-write" in store._command(writable)
+    assert "--sandbox" not in store._command(writable)
     assert "--approve-for-me" in store._command(writable)
     assert writable["context"]["resources"][0]["name"] == "geometry"
     assert "<vispraxis_context>" in store._command(writable)[-1]
@@ -323,3 +396,100 @@ def test_preflight_blocks_missing_local_resources(tmp_path, monkeypatch):
         assert "本地资源路径" in str(error)
     else:
         raise AssertionError("missing resource should block execution")
+
+def test_queued_execution_rejects_git_revision_drift(tmp_path, monkeypatch):
+    from app.execution_service import ExecutionStore
+
+    store = ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    revision = "initial"
+    monkeypatch.setattr(store, "_git_output", lambda _workspace, args: revision if args == ["rev-parse", "HEAD"] else "")
+    monkeypatch.setattr("app.execution_service.shutil.which", lambda command: command)
+    draft = store.create("Run regression", "codex", str(tmp_path), context={
+        "workflow": {"steps": ["Run baseline"], "acceptance": "Baseline recorded", "handoff": "Baseline missing"},
+    })
+    queued = store.enqueue(draft["id"])
+    assert queued["context"]["dispatch_snapshot"]["git_revision"] == "initial"
+
+    revision = "changed"
+    store.dispatch_queued()
+
+    failed = store.get(draft["id"])
+    assert failed["status"] == "failed"
+    assert "项目提交版本" in failed["error"]
+    assert failed["handoff_reason"] == failed["error"]
+    store.update_decision(draft["id"], "rejected", "Keep the new project revision")
+    assert "handoff_reason" not in store.get(draft["id"])
+    retry = store.retry(draft["id"])
+    assert "dispatch_snapshot" not in retry["context"]
+
+def test_queued_metric_requires_current_execution_and_checks_threshold(tmp_path):
+    import json
+
+    from app.execution_service import ExecutionStore
+
+    store = ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    task = store.create("Run evaluation", "codex", str(tmp_path), context={
+        "workflow": {
+            "steps": ["Run evaluation"],
+            "acceptance": "Accuracy at least 0.9",
+            "handoff": "Accuracy missing or below target",
+            "metric": {"file": "metrics.json", "key": "accuracy", "operator": ">=", "threshold": 0.9},
+        },
+    })
+    record = store.enqueue(task["id"])
+    evidence = tmp_path / "metrics.json"
+    for execution_id, value, passed in [("old", 1, False), (task["id"], 0.89, False), (task["id"], 0.9, True)]:
+        evidence.write_text(json.dumps({"execution_id": execution_id, "accuracy": value}), encoding="utf-8")
+        result = store._evaluate_metric(record)
+        assert result["passed"] is passed
+        store._finish(task["id"], "completed", 0, None, result)
+        assert ("handoff_reason" not in store.get(task["id"])) is passed
+
+def test_dispatch_blocks_dataset_changes(tmp_path, monkeypatch):
+    from app import main
+    from app.execution_service import ExecutionStore
+    from types import SimpleNamespace
+
+    image = tmp_path / "sample.jpg"
+    image.write_bytes(b"image")
+    annotation = tmp_path / "sample.xml"
+    annotation.write_text("first", encoding="utf-8")
+    asset = SimpleNamespace(hierarchy=["type", "branch", "v1"], relative_path=image.name,
+                            companion_images=[], xml=SimpleNamespace(path=annotation.name))
+    monkeypatch.setattr(main, "_managed_storage_assets", lambda force: (tmp_path, [asset], 1))
+
+    store = ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    task = store.create("Run dataset evaluation", "codex", str(tmp_path), context={
+        "resources": [{"dataset_version": {"category": "type", "branch": "branch", "version": "v1"}}],
+        "workflow": {"steps": ["Evaluate"], "acceptance": "Record score", "handoff": "Dataset changed"},
+    })
+    queued = store.enqueue(task["id"], main._task_dataset_manifest)
+    assert queued["context"]["dispatch_snapshot"]["datasets"][0]["group_count"] == 1
+
+    annotation.write_text("other", encoding="utf-8")
+    store.dispatch_queued(main._task_dataset_manifest)
+    assert store.get(task["id"])["status"] == "failed"
+    assert "数据集版本内容" in store.get(task["id"])["handoff_reason"]
+
+def test_strategy_prompt_change_tracks_source_and_rejects_stale_version(tmp_path):
+    import pytest
+
+    from app.execution_service import ExecutionStore
+
+    store = ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    project = store.create_project(str(tmp_path), "Test project")
+    strategy = store.create_strategy(project["id"], "Sample checks", "Check sample metadata")
+    task = store.instantiate_strategy(strategy["id"])
+    changed = store.apply_strategy_prompt(
+        strategy["id"], task["id"], strategy["updated_at"],
+        "Check sample metadata and annotations", "Include annotation checks",
+    )
+    assert changed["context"]["reusable_prompt"] == changed["prompt"]
+    assert store.instantiate_strategy(strategy["id"])["prompt"].startswith(changed["prompt"])
+    history = store.list_strategy_changes(strategy["id"])
+    assert len(history) == 1
+    assert history[0]["execution_id"] == task["id"]
+    assert history[0]["before_prompt"] == strategy["prompt"]
+    with pytest.raises(ValueError):
+        store.apply_strategy_prompt(strategy["id"], task["id"], strategy["updated_at"], "Stale edit", "Test conflict")
+    assert store.get_strategy(strategy["id"])["prompt"] == changed["prompt"]

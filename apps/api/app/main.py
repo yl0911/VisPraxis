@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+import json
 import time
+from contextlib import asynccontextmanager
 import os
 import string
 import re
@@ -39,6 +43,9 @@ from .capability_service import (
     delete_capability,
     save_ai_settings,
     test_ai_connection,
+    draft_task_workflow,
+    parse_workflow_reply,
+    WORKFLOW_CHAT_INSTRUCTIONS,
 )
 from .models import (
     DataSource,
@@ -59,7 +66,30 @@ from .scanner import scan_local_source
 from .execution_service import detect_executors, execution_store
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="VisPraxis Data Center API", version="0.2.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    stop = asyncio.Event()
+
+    async def dispatch():
+        while not stop.is_set():
+            try:
+                await asyncio.to_thread(execution_store.dispatch_queued, _task_dataset_manifest)
+            except Exception:
+                logging.getLogger(__name__).exception("值班队列调度失败")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=1)
+            except TimeoutError:
+                pass
+
+    worker = asyncio.create_task(dispatch())
+    try:
+        yield
+    finally:
+        stop.set()
+        await worker
+
+
+app = FastAPI(title="VisPraxis Data Center API", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
@@ -75,6 +105,214 @@ _managed_storage_cache_lock = threading.Lock()
 @app.get("/api/executors")
 def executors_catalog():
     return {"items": detect_executors()}
+
+
+class WorkflowDraftRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=4000)
+    project: str = Field(default="", max_length=200)
+    strategy: str = Field(default="", max_length=200)
+    resources: list[str] = Field(default_factory=list, max_length=30)
+    conversation: str = Field(default="", max_length=8000)
+    message: str = Field(default="", max_length=4000)
+    execution_id: str | None = Field(default=None, max_length=80)
+    project_id: str | None = Field(default=None, max_length=80)
+    executor_id: str | None = Field(default=None, max_length=24)
+    resource_ids: list[str] = Field(default_factory=list, max_length=30)
+
+
+def _workflow_strategy_context(execution_id: str | None) -> dict:
+    if not execution_id:
+        return {}
+    execution = execution_store.get(execution_id)
+    context = execution.get("context")
+    reference = context.get("strategy") if isinstance(context, dict) else None
+    if not isinstance(reference, dict) or not reference.get("id"):
+        return {}
+    try:
+        strategy = execution_store.get_strategy(str(reference["id"]))
+    except KeyError:
+        return {"name": reference.get("name"), "status": "来源策略已删除"}
+    if strategy["project_id"] != execution["project_id"]:
+        return {}
+    strategy_context = strategy.get("context")
+    strategy_context = strategy_context if isinstance(strategy_context, dict) else {}
+    workflow = strategy_context.get("workflow")
+    workflow = workflow if isinstance(workflow, dict) else {}
+    memories = strategy.get("learnings")
+    parent_id = strategy.get("parent_strategy_id")
+    parent = execution_store.get_strategy(str(parent_id)) if parent_id else None
+    parent_prompt = str(parent.get("prompt", ""))[:2500] if parent else ""
+    return {
+        "id": strategy["id"],
+        "version": strategy["updated_at"],
+        "name": strategy["name"],
+        "kind": strategy["strategy_kind"],
+        "category": parent["name"] if parent else strategy["name"],
+        "path": reference.get("path"),
+        "summary": str(strategy.get("summary", ""))[:1000],
+        "task_prompt": str(strategy_context.get("reusable_prompt") or strategy["prompt"])[:4000],
+        "parent_prompt": parent_prompt,
+        "method": str(strategy.get("method_summary", ""))[:1000],
+        "workflow": {
+            "steps": [str(step)[:350] for step in workflow.get("steps", [])[:12]] if isinstance(workflow.get("steps"), list) else [],
+            "acceptance": str(workflow.get("acceptance", ""))[:750],
+            "handoff": str(workflow.get("handoff", ""))[:750],
+        },
+        "recent_learnings": [
+            {key: str(memory.get(key, ""))[:350] for key in ("problem", "action", "validation", "conclusion")}
+            for memory in memories[-3:] if isinstance(memory, dict)
+        ] if isinstance(memories, list) else [],
+    }
+
+
+def _workflow_cli_resources(strategy: dict, resource_ids: list[str]) -> tuple[list[dict], list[dict]]:
+    catalog = task_context_options() if resource_ids else {}
+    by_id = {item["id"]: item for options in catalog.values() for item in options}
+    resources = [by_id.get(resource_id, {"id": resource_id, "status": "资源已移除或未发布"}) for resource_id in resource_ids]
+    explicit_versions = {
+        tuple(item["dataset_version"][key] for key in ("category", "branch", "version"))
+        for item in resources if item.get("dataset_version")
+    }
+    category = strategy.get("category")
+    question = strategy.get("name") if strategy.get("kind") in {"child", "special"} else None
+    if not category and not explicit_versions:
+        return resources, []
+
+    root, assets, _ = _managed_storage_assets()
+    groups = {}
+    for asset in assets:
+        key = _managed_dataset(asset)
+        if not key:
+            continue
+        matches_strategy = key[0] == category and (question is None or key[1] == question)
+        if key not in explicit_versions and not matches_strategy:
+            continue
+        if explicit_versions and key not in explicit_versions:
+            continue
+        entry = groups.setdefault(key, {
+            "category": key[0], "branch": key[1], "version": key[2],
+            "storage_root": str(root), "group_count": 0, "indexed_samples": [],
+            "match_source": "selected_version" if key in explicit_versions else "strategy",
+        })
+        entry["group_count"] += 1
+        if len(entry["indexed_samples"]) < 3:
+            entry["indexed_samples"].append({
+                "image": asset.relative_path,
+                "companions": asset.companion_images[:8],
+                "annotation": asset.xml.path if asset.xml else None,
+            })
+    for key in explicit_versions - groups.keys():
+        groups[key] = {"category": key[0], "branch": key[1], "version": key[2], "status": "所选版本未出现在标准目录索引"}
+    return resources, [groups[key] for key in sorted(groups)[:30]]
+
+
+def _workflow_project_inventory(project_id: str) -> dict:
+    strategies = execution_store.list_strategies(project_id)
+    main = {item["id"]: item["name"] for item in strategies if item["strategy_kind"] == "main"}
+    questions: dict[str, list[str]] = {name: [] for name in main.values()}
+    for item in strategies:
+        if item["strategy_kind"] == "child":
+            questions.setdefault(main.get(item["parent_strategy_id"], "未分组"), []).append(item["name"])
+    return {
+        "scope": "解决方案中心已登记的 question 子策略，非代码全集",
+        "registered_question_count": sum(map(len, questions.values())),
+        "groups": [
+            {"name": name, "count": len(names), "question_examples": names[:8]}
+            for name, names in sorted(questions.items())
+        ],
+    }
+
+
+@app.post("/api/workflow-drafts/analyze")
+def analyze_workflow_draft(payload: WorkflowDraftRequest):
+    if not payload.goal.strip() or any(len(name) > 200 for name in payload.resources):
+        raise HTTPException(status_code=422, detail="任务目标为空或资源名称过长")
+    try:
+        strategy_context = _workflow_strategy_context(payload.execution_id)
+        if payload.executor_id:
+            execution = execution_store.get(payload.execution_id) if payload.execution_id else None
+            project_id = execution.get("project_id") if execution else payload.project_id
+            if not project_id:
+                raise ValueError("请先选择本地项目，再使用 CLI 对话")
+            if payload.project_id and payload.project_id != project_id:
+                raise ValueError("此任务不属于当前选择的项目，请重新打开对应项目")
+            project = execution_store.get_project(str(project_id))
+            context = execution.get("context", {}) if execution else {}
+            resource_ids = payload.resource_ids
+            if not resource_ids and "resource_ids" not in payload.model_fields_set and isinstance(context, dict):
+                resource_ids = [item["id"] for item in context.get("resources", []) if isinstance(item, dict) and isinstance(item.get("id"), str)][:30]
+            resources, dataset_matches = _workflow_cli_resources(strategy_context, resource_ids)
+            instructions = WORKFLOW_CHAT_INSTRUCTIONS + (
+                " project_workspace 是本轮项目边界。项目问题只调查该目录及本轮明确选择的资源；不要搜索其他项目。"
+                " 如果用户要求总结、介绍或分析这个项目，先只读检查项目根目录实际存在的 README、配置、依赖清单和入口文件，"
+                "据此说明用途、模块、运行流程，并列出文件依据。策略登记清单只能用于补充业务范围，不得替代源码和项目文档。"
+                " 项目 question 数量查询：先从 project_inventory 给出已登记数量和分组。"
+                "如果用户问项目实际支持多少种 question，利用当前项目目录的只读搜索，"
+                "优先检查分派入口、配置和 handler 定义，按实际分派键去重，并报告统计范围及证据。"
+                "只有本地线索无法核实时才询问用户；未搜索前不要要求用户提供现有项目清单。"
+                "单纯查询数量只返回 analysis，不生成任务卡。"
+            )
+            if strategy_context.get("id"):
+                instructions += (
+                    " 仅当用户明确要求更新当前策略时，返回 JSON：analysis 和 strategy_change。"
+                    "strategy_change 只包含完整替换后的 prompt 和解释变更及依据的 reason。"
+                    "保留与本轮无关的原有约束，不声称已修改策略，也不要自行写入文件。"
+                )
+            result, resumed = execution_store.converse(payload.executor_id, str(project_id), instructions, {
+                "latest_user_message": payload.message.strip() or payload.goal.strip(),
+                "goal": payload.goal.strip(),
+                "conversation": payload.conversation,
+                "strategy_card": strategy_context,
+                "project_workspace": {"id": project["id"], "name": project["name"], "root": project["path"]},
+                "project_inventory": _workflow_project_inventory(str(project_id)),
+                "selected_resources": resources,
+                "selected_resource_names": payload.resources,
+                "indexed_dataset_matches": dataset_matches,
+            }, payload.execution_id)
+            reply = parse_workflow_reply(result, allow_text=True)
+            change = reply.pop("strategy_change", None)
+            if isinstance(change, dict) and strategy_context.get("id"):
+                reply["strategy_change"] = {
+                    **change, "strategy_id": strategy_context["id"], "version": strategy_context["version"],
+                    "before": strategy_context["task_prompt"],
+                }
+            return {**reply, "executor_id": payload.executor_id, "resumed": resumed}
+
+        return draft_task_workflow(
+            payload.goal.strip(), payload.project, payload.strategy, payload.resources,
+            payload.conversation, payload.message.strip(), strategy_context,
+        )
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在，请重新打开后发送") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+class StrategyPromptChange(BaseModel):
+    execution_id: str
+    version: str
+    prompt: str = Field(min_length=1, max_length=8000)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+@app.post("/api/strategies/{strategy_id}/prompt-changes")
+def apply_strategy_prompt_change(strategy_id: str, payload: StrategyPromptChange):
+    try:
+        return execution_store.apply_strategy_prompt(
+            strategy_id, payload.execution_id, payload.version, payload.prompt, payload.reason,
+        )
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="策略或关联任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/strategies/{strategy_id}/prompt-changes")
+def list_strategy_prompt_changes(strategy_id: str):
+    try:
+        return {"items": execution_store.list_strategy_changes(strategy_id)}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="策略不存在") from error
 
 
 class ExecutionCreate(BaseModel):
@@ -100,6 +338,10 @@ class ExecutionDecisionUpdate(BaseModel):
     note: str = ""
 
 
+class ExecutionRenameUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+
+
 class ExecutionDraftUpdate(BaseModel):
     prompt: str
     executor_id: str
@@ -121,6 +363,10 @@ class StrategyCreate(BaseModel):
     permission_mode: str = "read_only"
     context: dict[str, object] = Field(default_factory=dict)
     source_execution_id: str | None = None
+    parent_strategy_id: str | None = None
+    strategy_kind: str = "main"
+    method_summary: str = ""
+    outputs: list[str] = Field(default_factory=list)
 
 
 @app.get("/api/projects")
@@ -149,6 +395,17 @@ def update_project_context(project_id: str, payload: ProjectContextUpdate):
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+@app.delete("/api/projects/{project_id}", status_code=204)
+def delete_project(project_id: str):
+    try:
+        execution_store.delete_project(project_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="项目不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return Response(status_code=204)
+
+
 @app.get("/api/strategies")
 def strategies_catalog(project_id: str | None = None):
     return {"items": execution_store.list_strategies(project_id)}
@@ -159,7 +416,8 @@ def create_strategy(payload: StrategyCreate):
     try:
         return execution_store.create_strategy(
             payload.project_id, payload.name, payload.prompt, payload.summary, payload.executor_id,
-            payload.permission_mode, payload.context, payload.source_execution_id,
+            payload.permission_mode, payload.context, payload.source_execution_id, payload.parent_strategy_id,
+            payload.strategy_kind, payload.method_summary, payload.outputs,
         )
     except KeyError as error:
         raise HTTPException(status_code=404, detail="项目或来源任务不存在") from error
@@ -173,6 +431,16 @@ def instantiate_strategy(strategy_id: str):
         return execution_store.instantiate_strategy(strategy_id)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="策略不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/strategies/{strategy_id}/learn/{execution_id}")
+def learn_strategy(strategy_id: str, execution_id: str):
+    try:
+        return execution_store.learn_strategy_from_execution(strategy_id, execution_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="策略或任务不存在") from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -191,6 +459,17 @@ def executions_catalog(project_id: str | None = None):
     return {"items": execution_store.list(project_id=project_id)}
 
 
+@app.delete("/api/executions/{execution_id}", status_code=204)
+def delete_execution(execution_id: str):
+    try:
+        execution_store.delete(execution_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return Response(status_code=204)
+
+
 @app.get("/api/execution-families")
 def execution_families(project_id: str = Query(min_length=1)):
     return {"items": execution_store.families(project_id)}
@@ -202,6 +481,16 @@ def create_execution(payload: ExecutionCreate):
         return execution_store.create(payload.prompt, payload.executor_id, payload.workspace, payload.permission_mode, payload.context, payload.project_id)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="项目不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/executions/{execution_id}/enqueue", status_code=202)
+def enqueue_execution(execution_id: str):
+    try:
+        return execution_store.enqueue(execution_id, _task_dataset_manifest)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -240,6 +529,16 @@ def retry_execution(execution_id: str):
 def update_execution_decision(execution_id: str, payload: ExecutionDecisionUpdate):
     try:
         return execution_store.update_decision(execution_id, payload.status, payload.note)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.put("/api/executions/{execution_id}/title")
+def rename_execution(execution_id: str, payload: ExecutionRenameUpdate):
+    try:
+        return execution_store.rename(execution_id, payload.title)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="任务不存在") from error
     except ValueError as error:
@@ -344,6 +643,21 @@ def task_context_options():
         }
         for category in hierarchy["categories"]
     ]
+    datasets.extend(
+        {
+            "id": "dataset-version:" + json.dumps([category["name"], branch["name"], version["name"]], ensure_ascii=False, separators=(",", ":")),
+            "kind": "dataset",
+            "name": " / ".join((category["name"], branch["name"], version["name"])),
+            "summary": f"{version['count']} 个标准数据组",
+            "count": version["count"],
+            "dataset_version": {
+                "category": category["name"], "branch": branch["name"], "version": version["name"],
+            },
+        }
+        for category in hierarchy["categories"]
+        for branch in category["branches"]
+        for version in branch["versions"]
+    )
     capabilities = [
         {
             "id": item.get("id"),
@@ -620,6 +934,8 @@ def version_previews(
     category: str | None = None,
     status_path: list[str] = Query(default=[]),
     search: str | None = None,
+    annotated_only: bool = False,
+    associated_only: bool = False,
     limit_per_version: int = Query(default=10, ge=1, le=20),
 ):
     source = _source_or_404(source_id)
@@ -627,6 +943,10 @@ def version_previews(
     grouped: dict[str, dict] = {}
     for asset in candidates:
         if asset.role != "primary":
+            continue
+        if annotated_only and not asset.xml:
+            continue
+        if associated_only and not (asset.companion_images or asset.xml):
             continue
         dataset = _asset_dataset(source, asset.hierarchy)
         if not dataset or dataset[1] != branch or (category and dataset[0] != category):
@@ -645,6 +965,8 @@ def branch_previews(
     category: str = Query(min_length=1),
     status_path: list[str] = Query(default=[]),
     search: str | None = None,
+    annotated_only: bool = False,
+    associated_only: bool = False,
     limit_per_branch: int = Query(default=10, ge=1, le=20),
 ):
     source = _source_or_404(source_id)
@@ -652,6 +974,10 @@ def branch_previews(
     grouped: dict[str, dict] = {}
     for asset in candidates:
         if asset.role != "primary":
+            continue
+        if annotated_only and not asset.xml:
+            continue
+        if associated_only and not (asset.companion_images or asset.xml):
             continue
         dataset = _asset_dataset(source, asset.hierarchy)
         if not dataset or dataset[0] != category:
@@ -674,16 +1000,25 @@ def list_assets(
     version: str | None = None,
     status_path: list[str] = Query(default=[]),
     search: str | None = None,
+    annotated_only: bool = False,
+    associated_only: bool = False,
 ):
     source = _source_or_404(source_id)
     mappings = source.options.get("dataset_mappings", [])
-    if mappings and (category or branch or version):
+    if annotated_only or associated_only or (mappings and (category or branch or version)):
         candidates, _ = repository.list_assets(source_id, 0, 10_000_000, None, None, status_path, search)
         candidates = [asset for asset in candidates if (
-            (dataset := _asset_dataset(source, asset.hierarchy))
-            and (not category or dataset[0] == category)
-            and (not branch or dataset[1] == branch)
-            and (not version or dataset[2] == version)
+            (not annotated_only or (asset.role == "primary" and asset.xml is not None))
+            and (not associated_only or (asset.role == "primary" and bool(asset.companion_images or asset.xml)))
+            and (
+                not (category or branch or version)
+                or (
+                    (dataset := _asset_dataset(source, asset.hierarchy))
+                    and (not category or dataset[0] == category)
+                    and (not branch or dataset[1] == branch)
+                    and (not version or dataset[2] == version)
+                )
+            )
         )]
         total = len(candidates)
         items = candidates[skip : skip + limit]
@@ -1118,6 +1453,61 @@ def _managed_storage_assets(force: bool = False):
 
 def _managed_dataset(asset) -> tuple[str, str, str] | None:
     return tuple(asset.hierarchy[:3]) if len(asset.hierarchy) >= 3 else None
+
+
+def _task_dataset_manifest(context: dict) -> list[dict]:
+    versions = set()
+    for resource in context.get("resources") or []:
+        selection = resource.get("dataset_version") if isinstance(resource, dict) else None
+        if selection is None:
+            continue
+        if not isinstance(selection, dict):
+            raise ValueError("数据集版本引用无效")
+        fields = tuple(selection.get(key) for key in ("category", "branch", "version"))
+        if any(not isinstance(value, str) or not value.strip() for value in fields):
+            raise ValueError("数据集版本必须包含类别、分支和版本")
+        versions.add(fields)
+    if not versions:
+        return []
+
+    try:
+        root, assets, _ = _managed_storage_assets(force=True)
+    except HTTPException as error:
+        raise ValueError("无法读取本地标准数据目录") from error
+    grouped = {version: [] for version in versions}
+    for asset in assets:
+        version = _managed_dataset(asset)
+        if version in grouped:
+            grouped[version].append(asset)
+    manifest = []
+    for version, groups in sorted(grouped.items()):
+        name = " / ".join(version)
+        if not groups:
+            raise ValueError(f"找不到数据集版本：{name}")
+        digest = hashlib.sha256()
+        try:
+            for asset in sorted(groups, key=lambda item: item.relative_path):
+                paths = [asset.relative_path, *sorted(asset.companion_images)]
+                entries = []
+                for relative_path in paths:
+                    path = (root / relative_path).resolve()
+                    if not path.is_relative_to(root):
+                        raise ValueError(f"数据文件超出标准目录：{name}")
+                    stats = path.stat()
+                    entries.append((relative_path, stats.st_size, stats.st_mtime_ns))
+                if asset.xml:
+                    path = (root / asset.xml.path).resolve()
+                    if not path.is_relative_to(root):
+                        raise ValueError(f"标注文件超出标准目录：{name}")
+                    with path.open("rb") as stream:
+                        annotation_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    entries.append((asset.xml.path, annotation_digest))
+                digest.update(json.dumps(entries, ensure_ascii=False).encode("utf-8"))
+                digest.update(b"\n")
+        except OSError as error:
+            raise ValueError(f"无法读取数据集版本：{name}") from error
+        manifest.append({"name": name, "root": str(root), "group_count": len(groups), "digest": digest.hexdigest()})
+    return manifest
 
 
 @app.get("/api/storage/hierarchy")

@@ -32,6 +32,7 @@ import {
   LockKeyhole,
   MonitorCog,
   PackageCheck,
+  Pencil,
   Play,
   Plus,
   Radio,
@@ -47,6 +48,7 @@ import {
   TestTube2,
   Trash2,
   WandSparkles,
+  Sparkles,
   Workflow,
   X,
   XCircle,
@@ -73,13 +75,58 @@ interface ExecutorInfo {
   executable?: string | null;
   supports_parallel: boolean;
 }
+interface TaskAnalysisTurn {
+  delivery?: "pending" | "failed";
+  error?: string;
+  executor?: string;
+  resumed?: boolean;
+  input: string;
+  reply: string;
+}
+
+interface StrategyPromptProposal {
+  strategy_id: string;
+  version: string;
+  before: string;
+  prompt: string;
+  reason: string;
+}
+
+interface WorkflowProposal {
+  goal: string;
+  steps: string[];
+  acceptance: string;
+  handoff: string;
+  reusablePrompt: string;
+}
+
+function readTaskChat(key: string): { turns: TaskAnalysisTurn[]; proposal?: WorkflowProposal } | undefined {
+  try {
+    const stored = window.localStorage.getItem(key);
+    if (!stored) return;
+    const chat = JSON.parse(stored);
+    if (Array.isArray(chat?.turns)) return chat;
+  } catch {
+    return undefined;
+  }
+}
+
+function storeTaskChat(key: string, turns: TaskAnalysisTurn[], proposal?: WorkflowProposal) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify({ turns, proposal }));
+  } catch {
+    // Keep the in-memory conversation available if local storage is unavailable.
+  }
+}
+
 interface ExecutionInfo {
   id: string;
   title: string;
   prompt: string;
   executor_id: string;
   workspace: string;
-  status: "draft" | "starting" | "running" | "stopping" | "completed" | "failed" | "cancelled" | "interrupted";
+  handoff_reason?: string;
+  status: "draft" | "queued" | "starting" | "running" | "stopping" | "completed" | "failed" | "cancelled" | "interrupted";
   created_at: string;
   error?: string | null;
   permission_mode: "read_only" | "workspace_write";
@@ -89,7 +136,7 @@ interface ExecutionInfo {
   decision_note?: string;
   decided_at?: string | null;
   is_baseline?: boolean | number;
-  context?: { resources?: ContextOption[]; strategy?: { id: string; name: string } };
+  context?: { reusable_prompt?: string; analysis_turns?: TaskAnalysisTurn[]; metric_result?: { passed: boolean; detail: string; value?: number }; dispatch_snapshot?: { queued_at: string; datasets?: { name: string; root: string; group_count: number; digest: string }[]; git_revision: string | null; git_status: string; executor_path: string | null }; workflow?: { steps: string[]; acceptance: string; handoff: string; metric?: { file: string; key: string; operator: ">=" | "<="; threshold: number } }; resources?: ContextOption[]; strategy?: { id: string; name: string; prompt?: string; kind?: "main" | "child" | "special"; parent_id?: string | null; main_id?: string; main_name?: string; path?: string[]; learning_count?: number }; trigger?: { source: string; label: string }; optimization?: { mode: "diagnose" | "optimize" | "extend" | "validate"; request: string; contract_version: number }; authorization?: { mode: "supervised" | "autonomous"; allow_strategy_updates?: boolean; allow_capability_generation?: boolean } };
 }
 interface ProjectInfo {
   id: string;
@@ -109,6 +156,11 @@ interface StrategyInfo {
   permission_mode: "read_only" | "workspace_write";
   context: { resources?: ContextOption[] };
   source_execution_id?: string | null;
+  parent_strategy_id?: string | null;
+  strategy_kind: "main" | "child" | "special";
+  method_summary: string;
+  outputs: string[];
+  learnings?: { execution_id: string; created_at: string; problem: string; evidence: string[]; action: string; validation: string; conclusion: string }[];
   created_at: string;
   updated_at: string;
 }
@@ -125,6 +177,7 @@ interface ContextOption {
   entrypoints?: string[];
   source_location?: string;
   branches?: string[];
+  dataset_version?: { category: string; branch: string; version: string };
 }
 interface ExecutionResultInfo {
   status: string;
@@ -211,6 +264,16 @@ function executionEventText(event: unknown): string {
   }
   return "";
 }
+function executionEventIsKey(event: unknown): boolean {
+  if (!event || typeof event !== "object") return false;
+  const value = event as Record<string, unknown>;
+  if (typeof value.result === "string") return true;
+  if (value.item && typeof value.item === "object") {
+    const item = value.item as Record<string, unknown>;
+    return ["agent_message", "assistant_message"].includes(String(item.type));
+  }
+  return !!(value.message && typeof value.message === "object");
+}
 type View = "overview" | "preprocess" | "solutions" | "models" | "postprocess";
 const taskNames = {
   localization: "检测",
@@ -222,20 +285,20 @@ const nav = [
   ["overview", "本机工作台", LayoutDashboard],
   ["preprocess", "数据中心", ImageIcon],
   ["models", "能力中心", Boxes],
-  ["solutions", "策略库", Workflow],
+  ["solutions", "解决方案", Workflow],
 ] as const;
 const subNav: Record<View, string[]> = {
   overview: ["工作台"],
-  preprocess: ["数据管理", "数据源", "数据同步", "数据集", "标注/编辑", "工具集"],
-  solutions: ["策略库"],
-  models: ["能力列表", "接入与适配", "版本与配置", "调度记录"],
+  preprocess: ["数据管理", "数据源", "数据同步", "数据集", "标注/编辑"],
+  solutions: ["解决方案"],
+  models: ["能力资产", "接入与生成", "版本与适配", "使用记录"],
   postprocess: ["结果资产", "人工复核", "收纳规则", "导出任务"],
 };
 const viewDescriptions: Record<View, string> = {
   overview: "本地项目数据与能力的一体化工作区",
   preprocess: "数据来源、标准化信息与处理资产",
-  solutions: "固化流程与默认资源，反复生成可执行任务",
-  models: "模型、算法、脚本、工具与服务",
+  solutions: "按项目业务边界呈现动态策略与优化流程",
+  models: "全局可调用的模型、算法、脚本、工具与服务资产",
   postprocess: "处理结果、复核与导出任务",
 };
 const solutions = [
@@ -268,6 +331,32 @@ const solutions = [
   ],
 ];
 
+function VisPraxisMark({ className = "" }: { className?: string }) {
+  return (
+    <span className={`vispraxis-mark ${className}`.trim()} aria-hidden="true">
+      <svg viewBox="0 0 72 72">
+        <path className="mark-eye" d="M8 36c7.5-12 16.8-18 28-18s20.5 6 28 18c-7.5 12-16.8 18-28 18S15.5 48 8 36Z" />
+        <circle className="mark-iris" cx="36" cy="36" r="10" />
+        <path className="mark-route" d="M36 26v-8m0 28v8m10-18h10M26 36H16" />
+        <circle cx="36" cy="14" r="2.5" />
+        <circle cx="60" cy="36" r="2.5" />
+        <circle cx="36" cy="58" r="2.5" />
+        <circle cx="12" cy="36" r="2.5" />
+      </svg>
+    </span>
+  );
+}
+
+function executionDisplayTitle(title: string, execution?: ExecutionInfo) {
+  if (title.length <= 32) return title;
+  const strategyName = execution?.context?.strategy?.name;
+  const configuredMode = execution?.context?.optimization?.mode;
+  const inferredMode = title.includes("诊断") ? "diagnose" : title.includes("扩展") ? "extend" : title.includes("验证") ? "validate" : title.includes("优化") ? "optimize" : undefined;
+  const mode = configuredMode || inferredMode;
+  const modeLabel = mode ? ({ diagnose: "诊断", optimize: "优化", extend: "扩展", validate: "验证" } as const)[mode] : "任务";
+  return strategyName ? `${strategyName} · ${modeLabel}` : `${title.slice(0, 26)}…`;
+}
+
 export function App() {
   const [data, setData] = useState<Payload>();
   const [view, setView] = useState<View>("overview");
@@ -277,6 +366,7 @@ export function App() {
   const [search, setSearch] = useState("");
   const [notice, setNotice] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [workspaceFocus, setWorkspaceFocus] = useState<{ projectId: string; executionId: string; revision: number }>();
   useEffect(() => {
     fetch("/api/dashboard")
       .then((r) => (r.ok ? r.json() : Promise.reject()))
@@ -326,40 +416,48 @@ export function App() {
     );
   const selected = data.images.find((x) => x.id === selectedId) ?? images[0];
   return (
-    <div className="shell">
+    <div className="shell handheld-shell">
       <aside className="sidebar">
-        <div className="brand" title="VisPraxis 视抉"><b>VP</b></div>
-        <nav>
-          {nav.map(([id, label, Icon]) => (
+        <div className="brand" title="VisPraxis 像素程序员与机器人">
+          <span className="sidebar-mascot" role="img" aria-label="戴眼镜的程序员在台式电脑前敲代码，旁边站着一个小机器人" />
+          <strong>VisPraxis</strong>
+        </div>
+        <nav aria-label="主导航">
+          {nav.map(([id, label], index) => (
             <button
-              className={view === id ? "active" : ""}
+              className={!settingsOpen && view === id ? "active" : ""}
               onClick={() => {
                 setSettingsOpen(false);
                 setView(id);
                 setSubPage(0);
               }}
               key={id}
+              data-section={id}
               title={label}
               aria-label={label}
+              aria-current={!settingsOpen && view === id ? "page" : undefined}
             >
-              <Icon size={20} />
+              <span className="sidebar-pixel-icon" style={{ backgroundPosition: `-${(index + 1) * 32}px 0` }} aria-hidden="true" />
+              <span className="handheld-nav-label">{id === "overview" ? "工作台" : label}</span>
             </button>
           ))}
         </nav>
         <footer>
+          <span className="handheld-grille" aria-hidden="true" />
           <button className={settingsOpen ? "active" : ""} onClick={() => setSettingsOpen(true)} title="系统设置" aria-label="系统设置"><Settings size={20} /></button>
         </footer>
       </aside>
-      <main className="workspace">
+      <main className="workspace" data-view={settingsOpen ? "settings" : view}>
         {settingsOpen ? <SystemSettings /> : <>
         {view === "overview" &&
           <LocalWorkspace
             data={data}
+            focus={workspaceFocus}
             openData={() => { setView("preprocess"); setSubPage(0); }}
             openCapabilities={() => { setView("models"); setSubPage(0); }}
           />}
         {view === "preprocess" && <div className="center-page"><nav className="center-horizontal-nav"><span><ImageIcon size={16} /><b>数据中心</b></span><div>{subNav.preprocess.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}>{label}</button>)}</div></nav><section className="center-page-content"><ImageDataCenter page={subPage} /></section></div>}
-        {view === "solutions" && <StrategyLibrary openWorkspace={() => { setView("overview"); setSubPage(0); }} />}
+        {view === "solutions" && <StrategyLibrary openWorkspace={(projectId, executionId) => { setWorkspaceFocus({ projectId, executionId, revision: Date.now() }); setView("overview"); setSubPage(0); }} />}
         {view === "models" && <div className="center-page"><nav className="center-horizontal-nav"><span><Boxes size={16} /><b>能力中心</b></span><div>{subNav.models.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}>{label}</button>)}</div></nav><section className="center-page-content">{subPage < 2 ? <CapabilityCenter page={subPage} /> : <Reserved title={subNav.models[subPage]} />}</section></div>}
         {view === "postprocess" &&
           (subPage === 0 ? (
@@ -384,17 +482,21 @@ export function App() {
 
 function LocalWorkspace({
   data,
+  focus,
   openData,
   openCapabilities,
 }: {
   data: Payload;
+  focus?: { projectId: string; executionId: string; revision: number };
   openData: () => void;
   openCapabilities: () => void;
 }) {
   const [executors, setExecutors] = useState<ExecutorInfo[]>([]);
   const [activeExecutor, setActiveExecutor] = useState("codex");
   const [prompt, setPrompt] = useState("");
+  const [optimizationMode, setOptimizationMode] = useState<"diagnose" | "optimize" | "extend" | "validate">("optimize");
   const [permissionMode, setPermissionMode] = useState<"read_only" | "workspace_write">("read_only");
+  const [fullAuthorization, setFullAuthorization] = useState(false);
   const [executions, setExecutions] = useState<ExecutionInfo[]>([]);
   const [executionFamilies, setExecutionFamilies] = useState<ExecutionFamily[]>([]);
   const [selectedExecution, setSelectedExecution] = useState<string>();
@@ -411,10 +513,9 @@ function LocalWorkspace({
   const [selectedContexts, setSelectedContexts] = useState<ContextOption[]>([]);
   const [contextPicker, setContextPicker] = useState<"project-data" | "project-capability" | "draft-data" | "draft-capability" | null>(null);
   const [contextSearch, setContextSearch] = useState("");
-  const [draftPrompt, setDraftPrompt] = useState("");
-  const [draftExecutor, setDraftExecutor] = useState("codex");
-  const [draftPermission, setDraftPermission] = useState<"read_only" | "workspace_write">("read_only");
   const [draftResources, setDraftResources] = useState<ContextOption[]>([]);
+  const [newTaskResources, setNewTaskResources] = useState<ContextOption[] | null>(null);
+  const [newChatRevision, setNewChatRevision] = useState(0);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [activeProjectId, setActiveProjectId] = useState("");
   const [projectPicker, setProjectPicker] = useState(false);
@@ -424,16 +525,23 @@ function LocalWorkspace({
   const [projectParent, setProjectParent] = useState<string | null>(null);
   const [projectDirectories, setProjectDirectories] = useState<{ name: string; path: string }[]>([]);
   const [taskQuery, setTaskQuery] = useState("");
-  const [taskFilter, setTaskFilter] = useState<"all" | "active" | "draft" | "completed" | "attention">("all");
+  const [taskFilter, setTaskFilter] = useState<"all" | "queued" | "active" | "draft" | "verified" | "attention">("all");
+  const [renamingFamilyId, setRenamingFamilyId] = useState("");
+  const [renameValue, setRenameValue] = useState("");
   const [leftPaneWidth, setLeftPaneWidth] = useState(260);
   const [rightPaneWidth, setRightPaneWidth] = useState(280);
-  const loadExecutions = (projectId = activeProjectId) => Promise.all([
+  const [dismissedStrategySuggestions, setDismissedStrategySuggestions] = useState<Set<string>>(new Set());
+  const loadExecutions = (projectId = activeProjectId, preserveNewTask = true) => Promise.all([
     fetch(`/api/executions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`).then((response) => response.ok ? response.json() : Promise.reject()),
     projectId ? fetch(`/api/execution-families?project_id=${encodeURIComponent(projectId)}`).then((response) => response.ok ? response.json() : Promise.reject()) : Promise.resolve({ items: [] }),
   ]).then(([executionPayload, familyPayload]: [{ items: ExecutionInfo[] }, { items: ExecutionFamily[] }]) => {
     setExecutions(executionPayload.items);
     setExecutionFamilies(familyPayload.items);
-    setSelectedExecution((current) => current && executionPayload.items.some((item) => item.id === current) ? current : familyPayload.items[0]?.latest_id);
+    setSelectedExecution((current) => {
+      if (current && executionPayload.items.some((item) => item.id === current)) return current;
+      if (!current && preserveNewTask) return undefined;
+      return familyPayload.items[0]?.latest_id;
+    });
   });
   useEffect(() => {
     fetch("/api/executors")
@@ -446,22 +554,40 @@ function LocalWorkspace({
       .catch(() => setExecutors([]));
     fetch("/api/projects").then((response) => response.json()).then((payload: { items: ProjectInfo[] }) => {
       setProjects(payload.items);
-      const first = payload.items[0];
+      const first = payload.items.find((item) => item.id === focus?.projectId) || payload.items[0];
       if (first) { setActiveProjectId(first.id); setSelectedContexts(first.context?.resources || []); loadExecutions(first.id).catch(() => setTaskMessage("任务记录读取失败")); }
     }).catch(() => setTaskMessage("项目列表读取失败"));
   }, []);
   useEffect(() => {
-    if (!executions.some((item) => ["starting", "running", "stopping"].includes(item.status))) return;
-    const timer = window.setInterval(() => loadExecutions(activeProjectId).catch(() => undefined), 1800);
+    if (!activeProjectId) return;
+    setFullAuthorization(window.localStorage.getItem(`vispraxis:autonomy:${activeProjectId}`) === "full");
+  }, [activeProjectId]);
+  useEffect(() => {
+    if (!focus || !projects.some((item) => item.id === focus.projectId)) return;
+    const project = projects.find((item) => item.id === focus.projectId);
+    setActiveProjectId(focus.projectId);
+    setSelectedContexts(project?.context?.resources || []);
+    setExecutions([]);
+    setExecutionFamilies([]);
+    loadExecutions(focus.projectId).then(() => {
+      setSelectedExecution(focus.executionId);
+      setTaskMessage("已从策略工作流生成任务草稿");
+    }).catch(() => setTaskMessage("策略任务读取失败"));
+  }, [focus?.revision, projects.length]);
+  useEffect(() => {
+    if (!executions.some((item) => ["queued", "starting", "running", "stopping"].includes(item.status))) return;
+    const timer = window.setInterval(() => loadExecutions(activeProjectId, true).catch(() => undefined), 1800);
     return () => window.clearInterval(timer);
   }, [executions]);
   const currentExecution = executions.find((item) => item.id === selectedExecution);
+  const taskResources = currentExecution?.status === "draft" ? draftResources : newTaskResources ?? selectedContexts;
+  useEffect(() => {
+    setNewTaskResources(null);
+  }, [activeProjectId]);
+
   useEffect(() => setDecisionNote(currentExecution?.decision_note || ""), [currentExecution?.id, currentExecution?.decision_note]);
   useEffect(() => {
     if (!currentExecution || currentExecution.status !== "draft") return;
-    setDraftPrompt(currentExecution.prompt);
-    setDraftExecutor(currentExecution.executor_id);
-    setDraftPermission(currentExecution.permission_mode);
     setDraftResources(currentExecution.context?.resources || []);
   }, [currentExecution?.id]);
   useEffect(() => {
@@ -475,7 +601,7 @@ function LocalWorkspace({
   useEffect(() => {
     if (!selectedExecution) { setExecutionEvents([]); setExecutionResult(null); setExecutionLineage([]); setExecutionComparison(null); return; }
     const loadDetail = () => Promise.all([
-      fetch(`/api/executions/${selectedExecution}/events?tail=200`).then((response) => response.ok ? response.json() : Promise.reject()),
+      fetch(`/api/executions/${selectedExecution}/events?tail=1000`).then((response) => response.ok ? response.json() : Promise.reject()),
       fetch(`/api/executions/${selectedExecution}/result`).then((response) => response.ok ? response.json() : Promise.reject()),
       fetch(`/api/executions/${selectedExecution}/lineage`).then((response) => response.ok ? response.json() : Promise.reject()),
       fetch(`/api/executions/${selectedExecution}/comparison`).then((response) => response.ok ? response.json() : Promise.reject()),
@@ -486,23 +612,343 @@ function LocalWorkspace({
       setExecutionComparison((comparisonPayload as { comparison: ExecutionComparison | null }).comparison);
     }).catch(() => undefined);
     loadDetail();
-    if (!currentExecution || !["starting", "running", "stopping"].includes(currentExecution.status)) return;
+    if (!currentExecution || !["queued", "starting", "running", "stopping"].includes(currentExecution.status)) return;
     const timer = window.setInterval(loadDetail, 1800);
     return () => window.clearInterval(timer);
   }, [selectedExecution, currentExecution?.status, detailRevision]);
-  const submitDraft = async () => {
-    const value = prompt.trim();
+  const [strategySync, setStrategySync] = useState<{ executionId: string; name: string }>();
+  const linkedStrategy = currentExecution?.context?.strategy;
+  const syncedStrategyName = strategySync?.executionId === currentExecution?.id ? strategySync?.name : undefined;
+  useEffect(() => {
+    if (currentExecution?.status !== "completed" || !currentExecution.project_id) return;
+    const controller = new AbortController();
+    fetch(`/api/strategies?project_id=${encodeURIComponent(currentExecution.project_id)}`, { signal: controller.signal })
+      .then((response) => response.ok ? response.json() : Promise.reject())
+      .then((payload: { items: StrategyInfo[] }) => {
+        const strategy = payload.items.find((item) => item.source_execution_id === currentExecution.id
+          || item.learnings?.some((learning) => learning.execution_id === currentExecution.id));
+        if (strategy && !controller.signal.aborted) setStrategySync({ executionId: currentExecution.id, name: strategy.name });
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [currentExecution?.id, currentExecution?.status, currentExecution?.project_id]);
+
+
+
+  const [workflowSteps, setWorkflowSteps] = useState("");
+  const [workflowAcceptance, setWorkflowAcceptance] = useState("");
+  const [workflowHandoff, setWorkflowHandoff] = useState("");
+  const [workflowAiBusy, setWorkflowAiBusy] = useState(false);
+  const [chatRunBusy, setChatRunBusy] = useState(false);
+  const [analysisTurns, setAnalysisTurns] = useState<TaskAnalysisTurn[]>([]);
+  const [analysisMessage, setAnalysisMessage] = useState("");
+  const [analysisError, setAnalysisError] = useState("");
+  const newChatFailure = useRef<{ id: string; input: string; detail: string } | null>(null);
+  const [taskPanel, setTaskPanel] = useState<"chat" | "card" | "run">("chat");
+  const chatHistoryRef = useRef<HTMLDivElement>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const history = chatHistoryRef.current;
+    if (history) history.scrollTop = history.scrollHeight;
+  }, [analysisTurns, workflowAiBusy, taskPanel]);
+
+  const [reusablePrompt, setReusablePrompt] = useState("");
+  const [workflowProposal, setWorkflowProposal] = useState<WorkflowProposal>();
+  const [strategyPromptProposal, setStrategyPromptProposal] = useState<StrategyPromptProposal>();
+  const [applyingStrategyPrompt, setApplyingStrategyPrompt] = useState(false);
+  const pendingChatCard = useRef<{ id: string; proposal: NonNullable<typeof workflowProposal>; turns: TaskAnalysisTurn[] } | null>(null);
+  const canEditTaskCard = !currentExecution || currentExecution.status === "draft";
+  const [chatTaskId, setChatTaskId] = useState("");
+  const chatTask = executions.find((item) => item.id === chatTaskId);
+  const workflowAiRequest = useRef<AbortController | null>(null);
+  const [metricFile, setMetricFile] = useState("");
+  const [metricKey, setMetricKey] = useState("");
+  const [metricOperator, setMetricOperator] = useState<">=" | "<=">(">=");
+  const [metricThreshold, setMetricThreshold] = useState("");
+  const workflowExecutionId = currentExecution?.id;
+  const taskChatKey = `vispraxis:task-chat:${activeProjectId || "workspace"}:${workflowExecutionId || "new"}`;
+  useEffect(() => {
+    const draft = currentExecution?.status === "draft" ? currentExecution : undefined;
+    if (draft) {
+      setActiveExecutor(draft.executor_id);
+      setPermissionMode(draft.permission_mode);
+      setOptimizationMode(draft.context?.optimization?.mode ?? "optimize");
+      if (draft.context?.authorization) setFullAuthorization(draft.context.authorization.mode === "autonomous");
+    }
+    const saved = draft?.context?.workflow;
+    const pending = pendingChatCard.current;
+    const continued = pending && pending.id === draft?.id ? pending : undefined;
+    if (continued) pendingChatCard.current = null;
+    const storedChat = readTaskChat(taskChatKey);
+    const turns = continued?.turns ?? storedChat?.turns ?? currentExecution?.context?.analysis_turns ?? [];
+    setTaskPanel(continued ? "card" : "chat");
+    setWorkflowProposal(continued ? undefined : storedChat?.proposal);
+    setStrategyPromptProposal(undefined);
+    setAnalysisTurns(turns.map((turn) => turn.delivery === "pending"
+      ? { ...turn, delivery: "failed", error: "此消息的回复未保存，可以编辑重发。" }
+      : turn));
+    if (continued) storeTaskChat(taskChatKey, turns);
+    const failure = newChatFailure.current;
+    const draftFailure = failure?.id === draft?.id ? failure : null;
+    if (draftFailure) newChatFailure.current = null;
+    setAnalysisMessage(draftFailure?.input ?? "");
+    setAnalysisError(draftFailure?.detail ?? "");
+    setReusablePrompt(continued?.proposal.reusablePrompt || draft?.context?.reusable_prompt || "");
+    setWorkflowSteps(continued?.proposal.steps.join("\n") ?? saved?.steps.join("\n") ?? "");
+    setWorkflowAcceptance(continued?.proposal.acceptance ?? saved?.acceptance ?? "");
+    setWorkflowHandoff(continued?.proposal.handoff ?? saved?.handoff ?? "");
+    setMetricFile(saved?.metric?.file ?? "");
+    setMetricKey(saved?.metric?.key ?? "");
+    setMetricOperator(saved?.metric?.operator ?? ">=");
+    setMetricThreshold(saved?.metric ? String(saved.metric.threshold) : "");
+    setPrompt(continued?.proposal.goal ?? currentExecution?.context?.optimization?.request ?? (draft?.context?.strategy ? "" : draft?.prompt ?? ""));
+  }, [taskChatKey, newChatRevision]);
+  useEffect(() => () => {
+    workflowAiRequest.current?.abort();
+  }, [activeProjectId, workflowExecutionId, newChatRevision]);
+  const beginNewChat = () => {
+    workflowAiRequest.current?.abort();
+    setSelectedExecution(undefined);
+    setNewTaskResources(null);
+    setPermissionMode("read_only");
+    setFullAuthorization(false);
+    storeTaskChat(`vispraxis:task-chat:${activeProjectId || "workspace"}:new`, []);
+    setNewChatRevision((revision) => revision + 1);
+    setTaskMessage("");
+  };
+  const analyzeWorkflow = async () => {
+    const input = analysisMessage.trim();
+    const goal = prompt.trim() || workflowProposal?.goal || analysisTurns[0]?.input || input;
+    if (!goal || workflowAiBusy || (!input && analysisTurns.length)) return;
+    if (!activeProjectId) {
+      setAnalysisError("请先选择或导入本地项目。");
+      return;
+    }
+    const previousRun = currentExecution?.parent_execution_id
+      ? executions.find((item) => item.id === currentExecution.parent_execution_id)
+      : undefined;
+    const runEvidence = !canEditTaskCard ? currentExecution : previousRun;
+    const conversation = [
+      runEvidence
+        ? `关联执行：${runEvidence.status}。已知结果：${(!canEditTaskCard ? executionResult?.final_message : "")?.slice(0, 1800) || runEvidence.error || "未向 Chat 提供执行结论"}`
+        : "本轮尚无执行证据。",
+      reusablePrompt.trim() ? `现有标准提示词：${reusablePrompt.slice(0, 2200)}` : "",
+      workflowSteps.trim() || workflowAcceptance.trim() || workflowHandoff.trim()
+        ? `当前任务卡：\n${workflowSteps}\n验收：${workflowAcceptance}\n转人工：${workflowHandoff}`
+        : "",
+      ...analysisTurns.filter((turn) => !turn.delivery).slice(-4).flatMap((turn) => [`用户：${turn.input}`, `AI：${turn.reply}`]),
+    ].filter(Boolean).join("\n").slice(0, 8000);
+    setAnalysisError("");
+    const request = new AbortController();
+    workflowAiRequest.current = request;
+    const sentInput = input || goal;
+    const pending: TaskAnalysisTurn = { input: sentInput, reply: "", delivery: "pending", executor: activeExecutor };
+    const sentTurns = [...analysisTurns, pending];
+    setAnalysisTurns(sentTurns);
+    setAnalysisMessage("");
+    storeTaskChat(taskChatKey, sentTurns, workflowProposal);
+    setWorkflowAiBusy(true);
+    setTaskMessage("");
+    const strategy = currentExecution?.context?.strategy;
+    const resources = !canEditTaskCard ? currentExecution.context?.resources ?? [] : taskResources;
+    let newDraft: ExecutionInfo | undefined;
+    let conversationKey = taskChatKey;
+    const markFailed = (detail: string) => {
+      const turns = [...analysisTurns, { ...pending, delivery: "failed" as const, error: detail }];
+      storeTaskChat(conversationKey, turns, workflowProposal);
+      setAnalysisTurns(turns);
+      if (newDraft) newChatFailure.current = { id: newDraft.id, input: sentInput, detail };
+    };
+    try {
+      if (!currentExecution) {
+        const created = await fetch("/api/executions", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: goal, executor_id: activeExecutor, project_id: activeProjectId,
+            permission_mode: fullAuthorization ? "workspace_write" : permissionMode,
+            context: { resources, authorization: { mode: fullAuthorization ? "autonomous" : "supervised" } },
+          }),
+          signal: request.signal,
+        });
+        const payload = await created.json();
+        if (!created.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "新任务创建失败");
+        newDraft = payload as ExecutionInfo;
+        conversationKey = `vispraxis:task-chat:${activeProjectId}:${newDraft.id}`;
+        storeTaskChat(conversationKey, sentTurns, workflowProposal);
+      }
+      const response = await fetch("/api/workflow-drafts/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ goal, message: input || goal, conversation, execution_id: currentExecution?.id || newDraft?.id, project_id: activeProjectId || undefined, executor_id: activeExecutor, resource_ids: resources.slice(0, 30).map((item) => item.id), project: activeProject?.name, strategy: (strategy?.path?.join(" / ") || strategy?.name)?.slice(0, 200), resources: resources.slice(0, 30).map((item) => item.name.slice(0, 200)) }),
+        signal: request.signal,
+      });
+      const payload = await response.json();
+      if (request.signal.aborted) return;
+      if (!response.ok) {
+        const detail = typeof payload.detail === "string" ? payload.detail : "AI 分析失败";
+        markFailed(detail);
+        setAnalysisError(detail);
+        setTaskMessage("任务分析未完成");
+        return;
+      }
+      const proposal = Array.isArray(payload.steps) ? { goal, steps: payload.steps, acceptance: payload.acceptance, handoff: payload.handoff, reusablePrompt: typeof payload.reusable_prompt === "string" ? payload.reusable_prompt : "" } : undefined;
+      const reply = proposal
+        ? [payload.analysis, proposal.steps.map((step: string, index: number) => `${index + 1}. ${step}`).join("\n"), `验收：${proposal.acceptance}`, `转人工：${proposal.handoff}`].filter(Boolean).join("\n\n")
+        : payload.analysis;
+      const nextTurns = [...analysisTurns, { input: input || goal, reply, executor: payload.executor_id, resumed: payload.resumed }];
+      setAnalysisTurns(nextTurns);
+      storeTaskChat(conversationKey, nextTurns, proposal);
+      setWorkflowProposal(proposal);
+      setStrategyPromptProposal(payload.strategy_change);
+      setTaskMessage(proposal ? "任务建议已生成，可从对话生成或补充任务卡" : "");
+    } catch (error) {
+      if (!request.signal.aborted) {
+        const detail = error instanceof Error ? error.message : "AI 分析请求失败";
+        markFailed(detail);
+        setAnalysisError(detail);
+        setTaskMessage("任务分析未完成");
+      }
+    } finally {
+      if (newDraft && !request.signal.aborted) {
+        const created = newDraft;
+        setExecutions((items) => items.some((item) => item.id === created.id) ? items : [created, ...items]);
+        setSelectedExecution(created.id);
+        setNewTaskResources(null);
+        void loadExecutions(activeProjectId).catch(() => setTaskMessage("任务列表刷新失败"));
+      }
+      setWorkflowAiBusy(false);
+    }
+  };
+  const applyStrategyPromptProposal = async () => {
+    if (!strategyPromptProposal || !currentExecution || applyingStrategyPrompt) return;
+    const { strategy_id, version, prompt: strategyPrompt, reason } = strategyPromptProposal;
+    setApplyingStrategyPrompt(true);
+    setAnalysisError("");
+    try {
+      const response = await fetch(`/api/strategies/${strategy_id}/prompt-changes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ execution_id: currentExecution.id, version, prompt: strategyPrompt, reason }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "策略修改失败");
+      setStrategyPromptProposal(undefined);
+      setTaskMessage(`已更新策略「${payload.name}」的标准提示词，并保存变更记录。`);
+    } catch (error) {
+      setAnalysisError(error instanceof Error ? error.message : "策略修改失败");
+    } finally {
+      setApplyingStrategyPrompt(false);
+    }
+  };
+  const applyWorkflowProposal = async () => {
+    if (!workflowProposal) return;
+    if (!canEditTaskCard && currentExecution) {
+      const response = await fetch(`/api/executions/${currentExecution.id}/duplicate`, { method: "POST" });
+      if (!response.ok) { setAnalysisError("下一版任务卡创建失败"); return; }
+      const draft = await response.json() as ExecutionInfo;
+      pendingChatCard.current = { id: draft.id, proposal: workflowProposal, turns: analysisTurns };
+      await loadExecutions(activeProjectId);
+      setSelectedExecution(draft.id);
+      return;
+    }
+    setPrompt(workflowProposal.goal);
+    if (workflowProposal.reusablePrompt) setReusablePrompt(workflowProposal.reusablePrompt);
+    setWorkflowSteps(workflowProposal.steps.join("\n"));
+    setWorkflowAcceptance(workflowProposal.acceptance);
+    setWorkflowHandoff(workflowProposal.handoff);
+    setWorkflowProposal(undefined);
+    storeTaskChat(taskChatKey, analysisTurns);
+    setTaskPanel("card");
+  };
+  const submitDraft = async (
+    action: "start" | "save" | "enqueue" = "start",
+    chatRun?: { proposal: WorkflowProposal; draft?: ExecutionInfo; permission: "read_only" | "workspace_write" },
+  ) => {
+    const proposal = chatRun?.proposal;
+    const value = (proposal?.goal || prompt).trim();
     if (!value) return;
-    setTaskMessage("正在保存任务草稿...");
-    const response = await fetch("/api/executions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: value, executor_id: activeExecutor, permission_mode: permissionMode, project_id: activeProjectId || null, context: { resources: selectedContexts } }) });
-    if (!response.ok) { setTaskMessage("任务草稿保存失败"); return; }
+    const modeLabel = { diagnose: "诊断问题", optimize: "持续优化", extend: "扩展能力", validate: "验证回归" }[optimizationMode];
+    const resourceNames = "由 Agent 从数据中心与能力中心按项目业务边界动态检索；禁止为了完成流程强行匹配，未找到时必须明确报告缺失资产";
+    const draft = chatRun?.draft ?? (currentExecution?.status === "draft" ? currentExecution : undefined);
+    const executionPermission = chatRun?.permission ?? (fullAuthorization ? "workspace_write" : permissionMode);
+    const autonomous = fullAuthorization && executionPermission === "workspace_write";
+    const executionTemplate = (proposal?.reusablePrompt || reusablePrompt).trim();
+    const metricConfigured = !!(metricFile.trim() || metricKey.trim() || metricThreshold.trim());
+    const metric = metricConfigured ? { file: metricFile.trim(), key: metricKey.trim(), operator: metricOperator, threshold: Number(metricThreshold) } : undefined;
+    if (metric && (!metric.file || !metric.key || !metricThreshold.trim() || !Number.isFinite(metric.threshold))) {
+      setTaskMessage("请填写指标文件、指标字段和数字阈值");
+      return;
+    }
+    const workflow = { metric, steps: proposal?.steps ?? workflowSteps.split("\n").map((step) => step.trim()).filter(Boolean), acceptance: proposal?.acceptance ?? workflowAcceptance.trim(), handoff: proposal?.handoff ?? workflowHandoff.trim() };
+    const configured = workflow.steps.length || workflow.acceptance || workflow.handoff || metricConfigured;
+    const workflowPrompt = configured ? `\n\n【本轮流程配置】\n步骤：\n${workflow.steps.map((step, index) => `${index + 1}. ${step}`).join("\n")}\n验收条件：${workflow.acceptance}\n转人工条件：${workflow.handoff}\n触发转人工条件时停止后续变更，并记录证据和待决事项。` : "";
+    if ((configured || action === "enqueue") && (!workflow.steps.length || !workflow.acceptance || !workflow.handoff)) {
+      setTaskMessage("请填写执行步骤、验收条件和转人工条件");
+      return;
+    }
+    const strategyBase = draft?.context?.strategy ? `\n\n【既有策略基础】\n${draft.context.strategy.prompt || draft.prompt}\n\n策略只提供已验证的基础流程；本轮必须以用户刚输入的具体任务为准，不得把策略本身当成待执行任务。` : "";
+    const autonomyContract = autonomous ? "\n7. 自治授权：可在项目范围内直接修改或新增代码、参数、策略、脚本与工具集，并在验证有效后自动沉淀；不得越出当前项目和本地资产范围。" : "";
+    const compiledPrompt = `${value.split("\n")[0]}\n\n【VisPraxis 优化执行契约 v1】\n任务类型：${modeLabel}\n用户本轮具体任务：${value}\n项目：${activeProject?.name || "当前项目"}\n可用上下文：${resourceNames}${strategyBase}\n\n必须按以下闭环推进：\n1. 现状与证据：读取项目代码、已有资源和历史结果，说明问题在哪里；不要先假设解决方案。\n2. 方案与取舍：给出优先方案、备选方案、适用条件和失败边界。\n3. 落地动作：在权限范围内完成分析、参数调整、代码修改或新增模块；无法执行时给出可直接执行的步骤。\n4. 验证：使用对应数据或测试验证，记录基线、变化、失败样本与未覆盖范围。\n5. 结论：明确本轮是否有效，产出文件或配置在哪里，是否值得设为新基准。\n6. 下一轮：提出最小且明确的后续动作，并说明是否需要更新项目策略、数据或工具。${autonomyContract}\n\n最终输出必须包含：问题、证据、方案、动作、验证、结论、产出、下一轮建议、策略变化建议。${workflowPrompt}${executionTemplate ? `\n\n【可复用执行模板】\n${executionTemplate}` : ""}`;
+    const context = {
+      ...draft?.context,
+      analysis_turns: analysisTurns.filter((turn) => !turn.delivery).slice(-8).map((turn) => ({ executor: turn.executor, resumed: turn.resumed, input: turn.input.slice(0, 1200), reply: turn.reply.slice(0, 1800) })),
+      reusable_prompt: executionTemplate || undefined,
+      strategy: draft?.context?.strategy ? { ...draft.context.strategy, prompt: draft.context.strategy.prompt || draft.prompt } : undefined,
+      resources: chatRun?.draft?.id && chatRun.draft.id !== currentExecution?.id ? chatRun.draft.context?.resources ?? [] : taskResources,
+      trigger: { source: draft?.context?.strategy ? "strategy_chat" : "manual_chat", label: draft?.context?.strategy ? "从策略进入 Chat" : "人工从 Chat 发起" },
+      optimization: { mode: optimizationMode, request: value, contract_version: 1 },
+      workflow: configured ? workflow : undefined,
+      authorization: { mode: autonomous ? "autonomous" : "supervised", allow_strategy_updates: autonomous, allow_capability_generation: autonomous },
+    };
+    const response = await fetch(draft ? `/api/executions/${draft.id}/draft` : "/api/executions", {
+      method: draft ? "PUT" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: compiledPrompt, executor_id: activeExecutor, permission_mode: executionPermission, project_id: activeProjectId || null, context }),
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      setTaskMessage(typeof payload.detail === "string" ? payload.detail : "任务草稿保存失败");
+      return;
+    }
     const created = await response.json() as ExecutionInfo;
-    setPrompt(""); setSelectedExecution(created.id); setTaskMessage("任务草稿已保存到本机");
+    storeTaskChat(`vispraxis:task-chat:${activeProjectId || "workspace"}:${created.id}`, analysisTurns, chatRun ? undefined : workflowProposal);
+    setSelectedExecution(created.id);
+    setNewTaskResources(null);
+    if (action === "save") {
+      await loadExecutions(activeProjectId);
+      setTaskMessage("任务配置已保存为草稿");
+      return;
+    }
+    setPrompt("");
+    const started = await fetch(`/api/executions/${created.id}/${action}`, { method: "POST" });
+    if (!started.ok) { const payload = await started.json().catch(() => ({})); setTaskMessage(payload.detail || "优化任务启动失败"); await loadExecutions(); return; }
+    setTaskMessage(action === "enqueue" ? "任务已加入值班队列" : "任务已提交给 Agent 执行");
     await loadExecutions();
+  };
+  const startFromChat = async () => {
+    const permission = fullAuthorization ? "workspace_write" : permissionMode;
+    if (!workflowProposal || chatRunBusy || workflowAiBusy) return;
+    if (permission === "workspace_write" && !window.confirm(
+      `允许 ${activeExecutor} 在「${activeProject?.name || "当前项目"}」工作区内按这条任务建议修改文件？`,
+    )) return;
+    setChatRunBusy(true);
+    try {
+      let draft = currentExecution?.status === "draft" ? currentExecution : undefined;
+      if (currentExecution && !draft) {
+        const response = await fetch(`/api/executions/${currentExecution.id}/duplicate`, { method: "POST" });
+        if (!response.ok) throw new Error("无法创建下一版任务");
+        draft = await response.json() as ExecutionInfo;
+      }
+      await submitDraft("start", { proposal: workflowProposal, draft, permission });
+    } catch (error) {
+      setTaskMessage(error instanceof Error ? error.message : "任务执行请求失败");
+    } finally {
+      setChatRunBusy(false);
+    }
   };
   const openContextPicker = async (kind: "data" | "capability", target: "project" | "draft" = "project") => {
     setContextPicker(`${target}-${kind}`); setContextSearch("");
-    if (contextOptions.length) return;
+    setContextOptions([]);
     setContextLoading(true);
     try {
       const response = await fetch("/api/task-context/options");
@@ -515,7 +961,11 @@ function LocalWorkspace({
   };
   const toggleContext = async (option: ContextOption) => {
     if (contextPicker?.startsWith("draft-")) {
-      setDraftResources((items) => items.some((item) => item.id === option.id) ? items.filter((item) => item.id !== option.id) : [...items, option]);
+      const next = taskResources.some((item) => item.id === option.id)
+        ? taskResources.filter((item) => item.id !== option.id)
+        : [...taskResources, option];
+      if (currentExecution?.status === "draft") setDraftResources(next);
+      else setNewTaskResources(next);
       return;
     }
     const next = selectedContexts.some((item) => item.id === option.id) ? selectedContexts.filter((item) => item.id !== option.id) : [...selectedContexts, option];
@@ -557,8 +1007,59 @@ function LocalWorkspace({
     const response = await fetch(`/api/executions/${execution.id}/${action}`, { method: "POST" });
     if (!response.ok) { const payload = await response.json().catch(() => ({})); setTaskMessage(payload.detail || "任务操作失败"); return; }
     setTaskMessage(action === "start" ? "任务已开始运行" : "正在停止任务");
-    await loadExecutions();
+    await loadExecutions(activeProjectId, action === "cancel");
   };
+  const deleteExecution = async (execution: ExecutionInfo) => {
+    if (!window.confirm(`删除任务“${execution.title}”？任务记录和本地执行日志会被移除；已经沉淀到策略的记忆不会受影响。`)) return;
+    const response = await fetch(`/api/executions/${execution.id}`, { method: "DELETE" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); setTaskMessage(payload.detail || "任务删除失败"); return; }
+    setSelectedExecution(undefined);
+    setTaskMessage("任务已删除");
+    await loadExecutions(activeProjectId);
+  };
+  const renameExecution = async (execution: ExecutionInfo) => {
+    const title = renameValue.trim();
+    if (!title) return;
+    const response = await fetch(`/api/executions/${execution.id}/title`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }) });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) { setTaskMessage(payload.detail || "任务重命名失败"); return; }
+    setRenamingFamilyId(""); setRenameValue("");
+    await loadExecutions(activeProjectId);
+    setTaskMessage("任务名称已更新");
+  };
+  const learnStrategy = async (execution: ExecutionInfo) => {
+    const strategyId = execution.context?.strategy?.id;
+    if (!strategyId) return;
+    setTaskMessage("正在将本轮结果沉淀到来源策略...");
+    const response = await fetch(`/api/strategies/${strategyId}/learn/${execution.id}`, { method: "POST" });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || "策略记忆更新失败");
+    setTaskMessage(`已沉淀到策略：${execution.context?.strategy?.name}`);
+  };
+  async function acceptStrategySuggestion(execution: ExecutionInfo) {
+    if (execution.context?.strategy?.id) {
+      await learnStrategy(execution);
+      setStrategySync({ executionId: execution.id, name: execution.context.strategy.name });
+      setDismissedStrategySuggestions((items) => new Set(items).add(execution.id));
+      return;
+    }
+    const strategyResponse = await fetch(`/api/strategies?project_id=${encodeURIComponent(execution.project_id || activeProjectId)}`);
+    const strategyPayload = await strategyResponse.json().catch(() => ({ items: [] })) as { items?: StrategyInfo[] };
+    const existing = strategyPayload.items || [];
+    const request = execution.context?.optimization?.request || execution.title;
+    const identifiers = request.match(/[A-Za-z][A-Za-z0-9_]{3,}/g) || [];
+    const main = existing.find((item) => item.strategy_kind === "main" && request.toLowerCase().includes(item.name.toLowerCase()));
+    const candidate = [...identifiers].reverse().find((item) => item.includes("_") && item.toLowerCase() !== main?.name.toLowerCase()) || identifiers[0] || `strategy-${new Date().toISOString().slice(0, 10)}`;
+    const record = executionResult?.decision_record;
+    const template = execution.context?.reusable_prompt?.trim();
+    const promptText = `${template ? `${template}\n\n【已验证的执行记录】\n` : ""}任务范围：${request}\n已验证动作：${record?.action || "参考本次 Chat 执行记录"}\n验证方法：${record?.validation || "按本次任务的测试与数据进行回归"}\n当前结论：${record?.conclusion || executionResult?.final_message || "保留本次执行结论"}\n再次执行时先读取最新数据与项目现状，再复用有效方法，不得无依据重复失败动作。`;
+    const createResponse = await fetch("/api/strategies", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project_id: execution.project_id || activeProjectId, name: candidate, summary: `由 Chat 任务“${executionDisplayTitle(execution.title, execution)}”沉淀`, prompt: promptText, executor_id: execution.executor_id, permission_mode: execution.permission_mode, context: { resources: execution.context?.resources || [], workflow: execution.context?.workflow, reusable_prompt: template }, source_execution_id: execution.id, strategy_kind: main ? "child" : "main", parent_strategy_id: main?.id || null, method_summary: record?.action || "按任务证据持续优化", outputs: executionResult?.changed_by_execution || [] }) });
+    const payload = await createResponse.json().catch(() => ({}));
+    if (!createResponse.ok) throw new Error(payload.detail || "策略生成失败");
+    setDismissedStrategySuggestions((items) => new Set(items).add(execution.id));
+    setStrategySync({ executionId: execution.id, name: payload.name || candidate });
+    setTaskMessage(`已生成${main ? ` ${main.name} 下的` : ""}策略：${candidate}`);
+  }
   const duplicateExecution = async (execution: ExecutionInfo) => {
     setTaskMessage("正在复用任务快照...");
     const response = await fetch(`/api/executions/${execution.id}/duplicate`, { method: "POST" });
@@ -578,17 +1079,6 @@ function LocalWorkspace({
     setSelectedExecution(created.id);
     setTaskMessage("已保留失败证据并生成重试草稿，请调整后运行");
   };
-  const saveDraft = async (execution: ExecutionInfo) => {
-    const response = await fetch(`/api/executions/${execution.id}/draft`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: draftPrompt, executor_id: draftExecutor, permission_mode: draftPermission, context: { resources: draftResources } }) });
-    const payload = await response.json();
-    if (!response.ok) { setTaskMessage(payload.detail || "草稿保存失败"); return; }
-    const updated = payload as ExecutionInfo;
-    setExecutions((items) => items.map((item) => item.id === updated.id ? updated : item));
-    await loadExecutions(activeProjectId);
-    setSelectedExecution(updated.id);
-    setDetailRevision((value) => value + 1);
-    setTaskMessage("迭代草稿已保存，可确认后运行");
-  };
   const updateDecision = async (execution: ExecutionInfo, status: "pending" | "accepted" | "rejected") => {
     const response = await fetch(`/api/executions/${execution.id}/decision`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status, note: decisionNote }) });
     if (!response.ok) { setTaskMessage("决策记录保存失败"); return; }
@@ -604,29 +1094,75 @@ function LocalWorkspace({
     setExecutionResult(payload as ExecutionResultInfo);
     setTaskMessage(status === "approved" ? "已标记文件通过" : status === "rejected" ? "已标记文件拒绝" : "已恢复为待审核");
   };
-  const taskFilterMeta = [
-    { id: "all" as const, label: "全部", count: executionFamilies.length },
-    { id: "active" as const, label: "进行中", count: executionFamilies.filter((item) => item.running_count > 0).length },
-    { id: "draft" as const, label: "草稿", count: executionFamilies.filter((item) => item.latest_status === "draft").length },
-    { id: "completed" as const, label: "已完成", count: executionFamilies.filter((item) => item.latest_status === "completed").length },
-    { id: "attention" as const, label: "需关注", count: executionFamilies.filter((item) => ["failed", "cancelled", "interrupted"].includes(item.latest_status)).length },
-  ];
-  const visibleExecutionFamilies = executionFamilies.filter((family) => {
-    const queryMatched = !taskQuery.trim() || `${family.title} ${family.executor_id}`.toLowerCase().includes(taskQuery.trim().toLowerCase());
-    const statusMatched = taskFilter === "all"
-      || (taskFilter === "active" && family.running_count > 0)
-      || (taskFilter === "draft" && family.latest_status === "draft")
-      || (taskFilter === "completed" && family.latest_status === "completed")
-      || (taskFilter === "attention" && ["failed", "cancelled", "interrupted"].includes(family.latest_status));
-    return queryMatched && statusMatched;
+  const executionPermissionControls = <div className="task-permission-controls">
+    <label>执行权限
+      <select value={fullAuthorization ? "autonomous" : permissionMode}
+        onChange={(event) => {
+          const next = event.target.value;
+          const autonomous = next === "autonomous";
+          setFullAuthorization(autonomous);
+          setPermissionMode(next === "read_only" ? "read_only" : "workspace_write");
+          if (activeProjectId) window.localStorage.setItem(`vispraxis:autonomy:${activeProjectId}`, autonomous ? "full" : "supervised");
+        }}>
+        <option value="read_only">只读分析</option>
+        <option value="workspace_write">允许修改工作区</option>
+        <option value="autonomous">全权授权</option>
+      </select>
+    </label>
+  </div>;
+  const executionById = new Map(executions.map((execution) => [execution.id, execution]));
+  const taskStatuses = executionFamilies.map((family) => {
+    const latest = executionById.get(family.latest_id);
+    const category = latest?.handoff_reason ? "attention"
+      : latest?.context?.metric_result?.passed ? "verified"
+      : family.latest_status === "queued" ? "queued"
+      : family.running_count > 0 ? "active"
+      : family.latest_status === "draft" ? "draft" : undefined;
+    return { family, category };
   });
+  const taskFilterMeta = [
+    { id: "all", label: "全部" },
+    { id: "attention", label: "待人工" },
+    { id: "queued", label: "排队中" },
+    { id: "active", label: "运行中" },
+    { id: "verified", label: "已验收" },
+    { id: "draft", label: "草稿" },
+  ] as const;
+  const visibleExecutionFamilies = taskStatuses.filter(({ family, category }) => {
+    const query = taskQuery.trim().toLowerCase();
+    return (taskFilter === "all" || category === taskFilter)
+      && (!query || `${family.title} ${family.executor_id}`.toLowerCase().includes(query));
+  }).map(({ family }) => family);
   const pickerIsCapability = contextPicker?.endsWith("capability") ?? false;
-  const pickerSelectedContexts = contextPicker?.startsWith("draft-") ? draftResources : selectedContexts;
+  const pickerSelectedContexts = contextPicker?.startsWith("draft-") ? taskResources : selectedContexts;
   const visibleContextOptions = contextOptions.filter((option) => (pickerIsCapability ? option.kind === "capability" : option.kind !== "capability") && (!contextSearch || `${option.name} ${option.summary} ${option.type || ""}`.toLowerCase().includes(contextSearch.toLowerCase())));
   const activeProject = projects.find((item) => item.id === activeProjectId);
-  const currentTaskResources = currentExecution?.context?.resources || [];
-  const projectResourceIds = new Set(selectedContexts.map((item) => item.id));
-  const taskSpecificResources = currentTaskResources.filter((item) => !projectResourceIds.has(item.id));
+  const optimizationModes = [
+    { id: "diagnose" as const, label: "诊断", description: "先找到真实原因，不急于修改" },
+    { id: "optimize" as const, label: "优化", description: "基于现状迭代并验证效果" },
+    { id: "extend" as const, label: "扩展", description: "增加模块、工具或新的处理路径" },
+    { id: "validate" as const, label: "验证", description: "复测已有方案并决定是否升级" },
+  ];
+  const detailResources = canEditTaskCard ? taskResources : currentExecution?.context?.resources ?? [];
+  const detailGoal = canEditTaskCard ? workflowProposal?.goal || prompt.trim() || analysisTurns[0]?.input
+    : currentExecution?.context?.optimization?.request || currentExecution?.title;
+  const detailPermission = canEditTaskCard ? (fullAuthorization ? "全权授权" : permissionMode === "workspace_write" ? "允许修改" : "只读分析")
+    : currentExecution?.context?.authorization?.mode === "autonomous" ? "全权授权"
+    : currentExecution?.permission_mode === "workspace_write" ? "允许修改" : "只读分析";
+  const detailStatus = {
+    draft: "草稿", queued: "排队中", starting: "启动中", running: "运行中", stopping: "正在停止",
+    completed: "已完成", failed: "执行失败", cancelled: "已取消", interrupted: "已中断",
+  } as const;
+  const executionIsActive = !!currentExecution && ["queued", "starting", "running", "stopping"].includes(currentExecution.status);
+  const finalEventText = executionResult?.final_message?.trim() || "";
+  const keyExecutionEvents = executionEvents.filter((event) => {
+    const text = executionEventText(event).trim();
+    return executionEventIsKey(event) && !!text && !text.startsWith("::browser-complete") && text !== finalEventText;
+  });
+  const technicalExecutionEvents = executionEvents.filter((event) => {
+    const text = executionEventText(event).trim();
+    return !!text && !keyExecutionEvents.includes(event) && text !== finalEventText;
+  });
   const resizePane = (event: React.PointerEvent<HTMLDivElement>, side: "left" | "right") => {
     event.preventDefault();
     const startX = event.clientX;
@@ -642,95 +1178,319 @@ function LocalWorkspace({
   return (
     <div className="agent-workspace" style={{ "--left-pane": `${leftPaneWidth}px`, "--right-pane": `${rightPaneWidth}px` } as React.CSSProperties}>
       <aside className="agent-rail">
-        <header><span><Bot size={18} /></span><div><b>本地任务</b><small>按项目持续保留上下文</small></div><button title="添加项目" onClick={() => { setProjectPicker(true); browseProjectDirectory(); }}><Plus size={15} /></button></header>
+        <div className="agent-brand"><span><b>视抉 <em>工作台</em></b><small>VisPraxis Workspace</small></span></div>
+        <header><span><FolderTree size={18} /></span><div><b>本地项目</b><small>添加或切换项目</small></div><button title="添加本地项目" aria-label="添加本地项目" onClick={() => { setProjectPicker(true); browseProjectDirectory(); }}><Plus size={15} /></button></header>
         <div className="project-switch"><FolderTree size={13} /><span>当前项目</span><select value={activeProjectId} onChange={(event) => switchProject(event.target.value)}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select><small>{activeProject?.git_branch || "本地目录"} · {executionFamilies.length} 个任务</small></div>
-        <div className="project-resource-summary"><button onClick={openData}><Database size={12} /><span><b>{selectedContexts.filter((item) => item.kind !== "capability").length}</b> 数据</span></button><button onClick={openCapabilities}><Boxes size={12} /><span><b>{selectedContexts.filter((item) => item.kind === "capability").length}</b> 能力</span></button></div>
+        <div className="project-resource-summary"><button onClick={openData}><Database size={12} /><span><b>数据资产</b><small>AI 按需匹配</small></span></button><button onClick={openCapabilities}><Boxes size={12} /><span><b>能力资产</b><small>Agent 按需调用</small></span></button></div>
         <div className="task-browser-tools">
           <label><Search size={13} /><input value={taskQuery} onChange={(event) => setTaskQuery(event.target.value)} placeholder="检索任务" />{taskQuery && <button title="清空检索" onClick={() => setTaskQuery("")}><X size={11} /></button>}</label>
-          <div>{taskFilterMeta.map((item) => <button className={taskFilter === item.id ? "active" : ""} onClick={() => setTaskFilter(item.id)} key={item.id}>{item.label}<em>{item.count}</em></button>)}</div>
+          <div>{taskFilterMeta.map((item) => <button className={taskFilter === item.id ? "active" : ""} onClick={() => setTaskFilter(item.id)} key={item.id}>{item.label}<em>{item.id === "all" ? executionFamilies.length : taskStatuses.filter((task) => task.category === item.id).length}</em></button>)}</div>
         </div>
-        <button className={`task-session ${!currentExecution ? "active" : ""}`} onClick={() => setSelectedExecution(undefined)}><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
-        <div className="task-session-list">{visibleExecutionFamilies.map((family) => { const latest = executions.find((execution) => execution.id === family.latest_id); const active = !!selectedExecution && family.version_ids.includes(selectedExecution); return <div className={`task-session ${active ? "active" : ""}`} key={family.id}><button onClick={() => setSelectedExecution(family.latest_id)}><i className={family.latest_status} /><span><b>{family.title}</b><small>{family.executor_id} · {family.version_count} 个版本 · {family.baseline_version ? `基准 V${family.baseline_version}` : family.latest_status}</small></span></button>{latest?.status === "draft" && <button className="task-run" onClick={() => changeExecution(latest, "start")}><Play size={12} /></button>}{latest && ["starting", "running"].includes(latest.status) && <button className="task-run stop" onClick={() => changeExecution(latest, "cancel")}><X size={12} /></button>}</div>; })}{executionFamilies.length > 0 && visibleExecutionFamilies.length === 0 && <div className="task-browser-empty"><Search size={16} /><b>没有匹配任务</b><small>调整检索词或状态筛选</small></div>}</div>
+        <button className={`task-session ${!currentExecution ? "active" : ""}`} onClick={beginNewChat}><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
+        <div className="task-session-list">{visibleExecutionFamilies.map((family) => { const latest = executionById.get(family.latest_id); const active = !!selectedExecution && family.version_ids.includes(selectedExecution); const conciseTitle = executionDisplayTitle(family.title, latest); const isRenaming = renamingFamilyId === family.id; return <div className={`task-session ${active ? "active" : ""}`} key={family.id}><button onClick={() => setSelectedExecution(family.latest_id)}><i className={family.latest_status} /><span>{isRenaming ? <input className="task-rename-input" autoFocus value={renameValue} maxLength={80} onClick={(event) => event.stopPropagation()} onChange={(event) => setRenameValue(event.target.value)} onKeyDown={(event) => { event.stopPropagation(); if (event.key === "Enter" && latest) renameExecution(latest); if (event.key === "Escape") setRenamingFamilyId(""); }} /> : <b title={family.title}>{conciseTitle}</b>}<small>{family.executor_id} · {family.version_count} 个版本 · {latest?.handoff_reason ? "待人工" : latest?.context?.metric_result?.passed ? "已验收" : family.latest_status === "queued" ? "排队中" : family.baseline_version ? `基准 V${family.baseline_version}` : family.latest_status}</small></span></button>{latest && isRenaming ? <button className="task-edit active" title="保存名称" onClick={() => renameExecution(latest)}><Check size={11} /></button> : latest && <button className="task-edit" title="重命名任务" onClick={() => { setRenamingFamilyId(family.id); setRenameValue(conciseTitle); }}><Pencil size={11} /></button>}{latest && ["queued", "starting", "running"].includes(latest.status) && <button className="task-run stop" title="停止任务" onClick={() => changeExecution(latest, "cancel")}><X size={12} /></button>}{latest && !["queued", "starting", "running", "stopping"].includes(latest.status) && <button className="task-delete" title={latest.status === "draft" ? "删除草稿任务" : "删除任务记录"} onClick={() => deleteExecution(latest)}><Trash2 size={11} /></button>}</div>; })}{executionFamilies.length > 0 && visibleExecutionFamilies.length === 0 && <div className="task-browser-empty"><Search size={16} /><b>没有匹配任务</b><small>调整检索词或状态筛选</small></div>}</div>
         <footer><span><HardDrive size={13} />所有记录仅保存在本机</span></footer>
       </aside>
 
       <div className="pane-resizer" role="separator" aria-label="调整任务列表宽度" onPointerDown={(event) => resizePane(event, "left")} />
 
-      <section className="agent-chat">
+      <section data-panel={taskPanel} className={`agent-chat ${!currentExecution ? "empty" : currentExecution.status === "draft" ? "editing-draft" : ""}`}>
         <header>
-          <div><span><Terminal size={17} /></span><div><b>{activeProject?.name || "Agent 工作台"}</b><small>{activeProject?.path || "先选择本地项目，再描述任务"}</small></div></div>
+          <div><span><Terminal size={17} /></span><div><b title={currentExecution?.title || "新任务"}>{currentExecution ? executionDisplayTitle(currentExecution.title, currentExecution) : "新任务"}</b><small title={activeProject?.path || ""}>{currentExecution ? `${activeProject?.name || "本地项目"} · ${currentExecution.status}` : activeProject ? `基于 ${activeProject.name} 创建任务` : "先选择本地项目，再描述任务"}</small></div></div>
           <div className="executor-switch">
             {executors.map((executor) => <button className={activeExecutor === executor.id ? "active" : ""} disabled={!executor.available} onClick={() => setActiveExecutor(executor.id)} key={executor.id}><i className={executor.available ? "online" : ""} />{executor.name}</button>)}
           </div>
         </header>
-        {!currentExecution && <div className="chat-empty">
-          <span><WandSparkles size={25} /></span>
-          <h2>今天要处理什么？</h2>
-          <p>可以直接描述业务问题，也可以先从标准数据或已登记能力中选择上下文。不同任务可交给不同 CLI 并行执行。</p>
-          <div className="context-shortcuts">
-            <button onClick={() => openContextPicker("data")}><Database size={17} /><span><b>从数据开始</b><small>{data.sources.length} 个来源 · {data.images.length} 个索引样本</small></span><Plus size={14} /></button>
-            <button onClick={() => openContextPicker("capability")}><Boxes size={17} /><span><b>选择已有能力</b><small>脚本、模型、服务与执行器</small></span><Plus size={14} /></button>
-          </div>
-        </div>}
-        {currentExecution && <div className="chat-drafts">
-          {currentExecution.status !== "draft" && <article><span>你</span><p>{currentExecution.prompt}</p><small>{currentExecution.workspace}{currentExecution.parent_execution_id ? " · 由历史任务快照复用" : ""}</small></article>}
-          {currentExecution.status === "draft" && <section className="draft-editor">
-            <header><span><FileCheck2 size={14} /><b>{currentExecution.context?.strategy ? "策略任务草稿" : "任务草稿"}</b></span><small>{currentExecution.context?.strategy ? `来自策略：${currentExecution.context.strategy.name}` : currentExecution.parent_execution_id ? "基于历史任务复用" : "确认本次任务配置后运行"}</small></header>
-            <p className="draft-scope-note">这里配置的是一次执行任务，不会修改策略本身。需要固化流程时，请到策略库编辑或新建策略。</p>
-            <textarea value={draftPrompt} onChange={(event) => setDraftPrompt(event.target.value)} />
-            <div className="draft-resource-row">{draftResources.map((resource) => <span key={resource.id}>{resource.kind === "capability" ? <Boxes size={10} /> : <Database size={10} />}{resource.name}<button onClick={() => setDraftResources((items) => items.filter((item) => item.id !== resource.id))}><X size={9} /></button></span>)}</div>
-            <footer><span><button onClick={() => openContextPicker("data", "draft")}><Database size={12} />数据</button><button onClick={() => openContextPicker("capability", "draft")}><Boxes size={12} />能力</button><select value={draftExecutor} onChange={(event) => setDraftExecutor(event.target.value)}>{executors.filter((executor) => executor.available).map((executor) => <option value={executor.id} key={executor.id}>{executor.name}</option>)}</select><select value={draftPermission} onChange={(event) => setDraftPermission(event.target.value as "read_only" | "workspace_write")}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></span><button onClick={() => saveDraft(currentExecution)}>保存草稿</button></footer>
+        <nav className="task-panel-tabs workspace-view-tabs" aria-label="任务工作区">
+          <button type="button" className="btn" aria-pressed={taskPanel === "chat"} onClick={() => setTaskPanel("chat")}><Terminal size={13} />Chat</button>
+          <button type="button" className="btn" aria-pressed={taskPanel === "card"} onClick={() => setTaskPanel("card")}><FileCheck2 size={13} />任务卡</button>
+          <button type="button" className="btn" aria-pressed={taskPanel === "run"} disabled={!currentExecution} onClick={() => setTaskPanel("run")}><Activity size={13} />运行记录</button>
+        </nav>
+        {currentExecution && taskPanel === "run" && <div className="chat-drafts">
+          {currentExecution.status !== "draft" && taskMessage && <p className="task-status-message" role="status">{taskMessage}</p>}
+          {currentExecution.context?.metric_result && <section className="task-workflow saved-task-config task-outcome">
+            <span><FileCheck2 size={15} />{currentExecution.context.metric_result.passed ? "指标验收通过" : "指标需要人工核对"}</span>
+            <p>{currentExecution.context.metric_result.detail}</p>
           </section>}
+          {currentExecution.handoff_reason && <section className="task-workflow saved-task-config task-outcome">
+            <span><Workflow size={15} />待人工处理</span>
+            <p>{currentExecution.handoff_reason}</p>
+            {currentExecution.context?.workflow && <p><b>验收条件</b> {currentExecution.context.workflow.acceptance}</p>}
+            <div>
+              {currentExecution.status === "completed"
+                ? <button className="btn" onClick={() => updateDecision(currentExecution, "accepted")}>确认验收并采用</button>
+                : <button className="btn" onClick={() => retryExecution(currentExecution)}>生成重试草稿</button>}
+              <button className="btn" onClick={() => updateDecision(currentExecution, "rejected")}>结束交接，不采用</button>
+            </div>
+          </section>}
+          {currentExecution.status !== "draft" && <article><span>你</span><p>{currentExecution.prompt}</p><small>{currentExecution.workspace}{currentExecution.parent_execution_id ? " · 由历史任务快照复用" : ""}</small></article>}
+          {currentExecution.status === "draft" && currentExecution.context?.strategy && <section className="strategy-chat-ready"><header><GitBranch size={15} /><span><b>已载入策略：{currentExecution.context.strategy.path?.join(" / ") || currentExecution.context.strategy.name}</b><small>策略是本轮工作的基础，不是完整任务</small></span></header><p>请在下方说明这次要解决的具体问题，例如新增数据所在目录、目标 question、希望调整的参数或需要新增的代码模块。发送后 Agent 才会开始执行。</p><div><span><Database size={11} />继承策略资源</span><span><Archive size={11} />继承历史记忆</span><span><Workflow size={11} />沿用验证流程</span></div></section>}
           {currentExecution.status !== "draft" && currentExecution.context?.resources && currentExecution.context.resources.length > 0 && <div className="execution-context-row">{currentExecution.context.resources.map((resource) => <span key={resource.id}>{resource.kind === "capability" ? <Boxes size={11} /> : <Database size={11} />}{resource.name}</span>)}</div>}
           {currentExecution.status === "draft" && <section className={`preflight-card ${executionPreflight?.ready ? "ready" : "blocked"}`}><header><span>{executionPreflight?.ready ? <CircleCheck size={14} /> : <CircleAlert size={14} />}<b>运行前检查</b></span><em>{!executionPreflight ? "检查中" : executionPreflight.ready ? "可以运行" : "存在阻断项"}</em></header>{executionPreflight && <div>{executionPreflight.checks.map((check) => <span className={check.ok ? "ok" : "fail"} key={check.id}>{check.ok ? <Check size={11} /> : <XCircle size={11} />}<b>{check.label}</b><small>{check.detail}</small></span>)}</div>}{executionPreflight && executionPreflight.warnings.length > 0 && <footer>{executionPreflight.warnings.map((warning) => <span key={warning}><CircleAlert size={10} />{warning}</span>)}</footer>}</section>}
-          <div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿已准备" : `任务状态：${currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span>{currentExecution.status === "draft" && <button disabled={executionPreflight?.ready !== true} onClick={() => changeExecution(currentExecution, "start")}><Play size={12} />运行</button>}</div>
-          {executionEvents.map((event, index) => { const text = executionEventText(event); return text ? <article className="agent-event" key={index}><span><Bot size={12} /></span><p>{text}</p></article> : null; })}
+          <div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿" : `任务状态：${currentExecution.status === "queued" ? "值班排队中" : currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span></div>
+          {(executionIsActive ? executionEvents : keyExecutionEvents).map((event, index) => { const text = executionEventText(event); return text ? <article className={`agent-event ${executionEventIsKey(event) ? "key-event" : ""}`} key={index}><span><Bot size={12} /></span><p>{text}</p></article> : null; })}
+          {!executionIsActive && technicalExecutionEvents.length > 0 && <details className="execution-technical-log"><summary><Terminal size={12} /><span><b>执行明细</b><small>{technicalExecutionEvents.length} 条命令、警告与运行日志</small></span><ChevronRight size={12} /></summary><div>{technicalExecutionEvents.map((event, index) => { const text = executionEventText(event); return <article className="agent-event technical-event" key={index}><span><Terminal size={11} /></span><p>{text}</p></article>; })}</div></details>}
+          {syncedStrategyName && <p className="task-status-message">已回写策略：{syncedStrategyName}</p>}
+          {executionResult && !syncedStrategyName && (!currentExecution.context?.dispatch_snapshot || currentExecution.is_baseline) && !currentExecution.handoff_reason && currentExecution.status === "completed" && !dismissedStrategySuggestions.has(currentExecution.id) && <section className="strategy-learning-action"><span><GitBranch size={14} /><div><b>{currentExecution.context?.strategy ? `建议更新策略：${currentExecution.context.strategy.name}` : "建议将本次结果生成策略"}</b><small>{currentExecution.context?.strategy ? "把本轮有效的问题、动作、验证和结论加入历史记忆。" : "Agent 将判断为新大类或归入现有大类，并保存可复用流程。"}</small></div></span><div>{!fullAuthorization && <button onClick={() => setDismissedStrategySuggestions((items) => new Set(items).add(currentExecution.id))}>暂不处理</button>}<button className="primary" onClick={() => void acceptStrategySuggestion(currentExecution).catch((error) => setTaskMessage(error instanceof Error ? error.message : "策略回写失败"))}>{currentExecution.context?.strategy ? "整理为策略迭代记录" : "生成标准模板与策略卡"}</button></div></section>}
           {executionResult && <section className={`execution-result ${executionResult.status}`}><header><span><FileCheck2 size={15} /><b>执行结果</b>{!!currentExecution.is_baseline && <em>当前基准</em>}</span><div><em>{executionResult.status}</em>{["failed", "cancelled", "interrupted"].includes(currentExecution.status) ? <button onClick={() => retryExecution(currentExecution)}><RefreshCw size={11} />生成重试草稿</button> : <button onClick={() => duplicateExecution(currentExecution)}><RefreshCw size={11} />复用为新任务</button>}</div></header>{executionResult.decision_record && <article className="structured-record"><header><b>任务记忆</b><small>问题 · 证据 · 动作 · 验证 · 结论</small></header><dl><div><dt>问题</dt><dd>{executionResult.decision_record.problem}</dd></div><div><dt>证据</dt><dd>{executionResult.decision_record.evidence.map((item) => <span key={item}>{item}</span>)}</dd></div><div><dt>动作</dt><dd>{executionResult.decision_record.action}</dd></div><div><dt>验证</dt><dd>{executionResult.decision_record.validation}</dd></div><div><dt>结论</dt><dd>{executionResult.decision_record.conclusion}</dd></div></dl></article>}{!executionResult.decision_record && executionResult.final_message && <p>{executionResult.final_message}</p>}<div><span><small>事件</small><b>{executionResult.event_count}</b></span><span><small>本次修改</small><b>{executionResult.changed_by_execution?.length ?? executionResult.newly_changed_files.length}</b></span><span><small>退出码</small><b>{executionResult.exit_code ?? "-"}</b></span></div>{executionResult.change_details && executionResult.change_details.length > 0 ? <ul className="change-evidence">{executionResult.change_details.map((file) => { const review = executionResult.file_reviews?.[file.path]?.status || "pending"; return <li key={file.path}><em className={file.kind}>{file.kind === "created" ? "新增" : file.kind === "deleted" ? "删除" : "修改"}</em><code>{file.path}</code><small>{file.before_hash?.slice(0, 8) || "—"} → {file.after_hash?.slice(0, 8) || "—"}</small><span className="file-review-actions"><button className={review === "pending" ? "active" : ""} onClick={() => reviewFile(currentExecution, file.path, "pending")}>待审</button><button className={review === "approved" ? "active approved" : ""} onClick={() => reviewFile(currentExecution, file.path, "approved")}><Check size={9} />通过</button><button className={review === "rejected" ? "active rejected" : ""} onClick={() => reviewFile(currentExecution, file.path, "rejected")}><X size={9} />拒绝</button></span></li>; })}</ul> : (executionResult.changed_by_execution || executionResult.newly_changed_files).length > 0 && <ul>{(executionResult.changed_by_execution || executionResult.newly_changed_files).map((file) => <li key={file}>{file}</li>)}</ul>}{executionResult.diff_patch && <details className="diff-review"><summary><span>查看代码差异</span><small>{executionResult.diff_patch_file_count || 0} 个文件{executionResult.diff_patch_truncated ? " · 已截断" : ""}</small></summary><p>基于任务完成时的 Git 工作区；运行前已有改动可能包含其中。</p><pre>{executionResult.diff_patch}</pre></details>}<div className="decision-record"><input value={decisionNote} onChange={(event) => setDecisionNote(event.target.value)} maxLength={500} placeholder="可选：记录采用或放弃原因" /><span><button className={currentExecution.decision_status === "pending" ? "active" : ""} onClick={() => updateDecision(currentExecution, "pending")}>待观察</button><button className={currentExecution.is_baseline ? "active accepted" : ""} onClick={() => updateDecision(currentExecution, "accepted")}><Check size={10} />设为基准</button><button className={currentExecution.decision_status === "rejected" ? "active rejected" : ""} onClick={() => updateDecision(currentExecution, "rejected")}><X size={10} />不采用</button></span></div></section>}
         </div>}
-        <footer className="chat-composer">
-          {selectedContexts.length > 0 && <div className="composer-contexts">{selectedContexts.map((context) => <span key={context.id}>{context.kind === "capability" ? <Boxes size={10} /> : <Database size={10} />}{context.name}<button onClick={() => toggleContext(context)}><X size={9} /></button></span>)}</div>}
-          <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submitDraft(); } }} placeholder="描述任务，例如：分析 geometry 最新版本失败样本，并判断优先调参、扩展纯算模块还是准备训练数据……" />
-          <div><span><button onClick={() => openContextPicker("data")}><Database size={14} />数据</button><button onClick={() => openContextPicker("capability")}><Boxes size={14} />能力</button><select value={permissionMode} onChange={(event) => setPermissionMode(event.target.value as "read_only" | "workspace_write")}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></span><small>{taskMessage || executors.find((item) => item.id === activeExecutor)?.name || "未检测到 CLI"}</small><button className="send-task" disabled={!prompt.trim()} onClick={submitDraft}><Send size={15} /></button></div>
-        </footer>
+        {taskPanel !== "run" && <section className={`chat-composer task-config-panel ${taskPanel === "chat" ? "task-chat-panel" : ""}`}>
+          {canEditTaskCard && taskPanel === "card" && <>
+          <div className="optimization-mode-picker">{optimizationModes.map((mode) => <button className={optimizationMode === mode.id ? "active" : ""} title={mode.description} onClick={() => setOptimizationMode(mode.id)} key={mode.id}>{mode.label}</button>)}</div>
+          <div className="task-config">
+            <h2>核心任务与授权</h2>
+            <small>{linkedStrategy ? `回写目标：${linkedStrategy.path?.join(" / ") || linkedStrategy.name}` : "新业务线验证后，可从执行结果生成策略。"}</small>
+            <p>{currentExecution?.context?.strategy?.name || activeProject?.name || "当前工作区"}</p>
+            <div className="task-config-resources">
+              {taskResources.map((resource) => <span key={resource.id}>{resource.name}</span>)}
+                <button type="button" className="btn" onClick={() => openContextPicker("data", "draft")}>选择数据</button>
+                <button type="button" className="btn" onClick={() => openContextPicker("capability", "draft")}>选择能力</button>
+              <button type="button" className="btn" onClick={openData}>数据中心</button>
+              <button type="button" className="btn" onClick={openCapabilities}>能力中心</button>
+            </div>
+          <label>任务目标<textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="描述本轮要处理的问题或希望达到的结果" /></label>
+            <details open={!!reusablePrompt}>
+              <summary>供后续 AI 复用的标准提示词</summary>
+              <textarea aria-label="标准提示词" value={reusablePrompt} onChange={(event) => setReusablePrompt(event.target.value)} rows={4} />
+            </details>
+            <label>执行步骤（每行一步）<textarea value={workflowSteps} onChange={(event) => setWorkflowSteps(event.target.value)} rows={3} /></label>
+            <div className="task-card-conditions">
+              <label>验收条件<textarea value={workflowAcceptance} onChange={(event) => setWorkflowAcceptance(event.target.value)} rows={2} /></label>
+              <label>转人工条件<textarea value={workflowHandoff} onChange={(event) => setWorkflowHandoff(event.target.value)} rows={2} /></label>
+            </div>
+            <details>
+              <summary>指标验收（可选，仅值班任务）</summary>
+              <label>项目内 JSON 路径<input value={metricFile} onChange={(event) => setMetricFile(event.target.value)} placeholder="reports/metrics.json" /></label>
+              <label>指标字段<input value={metricKey} onChange={(event) => setMetricKey(event.target.value)} placeholder="accuracy" /></label>
+              <label>比较方式<select value={metricOperator} onChange={(event) => setMetricOperator(event.target.value as ">=" | "<=")}><option value=">=">大于等于</option><option value="<=">小于等于</option></select></label>
+              <label>阈值<input type="number" step="any" value={metricThreshold} onChange={(event) => setMetricThreshold(event.target.value)} /></label>
+            </details>
+          </div>
+
+          <div><span>{executionPermissionControls}</span><small>{taskMessage || (currentExecution?.status === "draft" && currentExecution.context?.strategy ? "请补充本轮具体任务后发送" : `AI 自动匹配全局资产 · ${executors.find((item) => item.id === activeExecutor)?.name || "未检测到 CLI"}`)}</small><div className="task-submit-actions">
+            <button type="button" className="btn" disabled={!prompt.trim() || workflowAiBusy} onClick={() => submitDraft("save")}>保存草稿</button>
+            <button type="button" className="btn" disabled={!prompt.trim() || workflowAiBusy} onClick={() => submitDraft()}>立即运行</button>
+            <button type="button" className="btn primary" disabled={!prompt.trim() || workflowAiBusy} onClick={() => submitDraft("enqueue")}>加入值班队列</button>
+          </div></div>
+          </>}
+          {taskPanel === "card" && !canEditTaskCard && currentExecution && <div className="task-config">
+            <h2>本次运行的任务卡</h2>
+            <p>{currentExecution.context?.optimization?.request || currentExecution.title}</p>
+            {currentExecution.context?.workflow && <>
+              <ol>{currentExecution.context.workflow.steps.map((step, index) => <li key={index}>{step}</li>)}</ol>
+              <p><b>验收条件</b> {currentExecution.context.workflow.acceptance}</p>
+              <p><b>转人工条件</b> {currentExecution.context.workflow.handoff}</p>
+            </>}
+            {currentExecution.context?.reusable_prompt && <details>
+              <summary>标准提示词</summary>
+              <pre className="task-card-template">{currentExecution.context.reusable_prompt}</pre>
+            </details>}
+            <button type="button" className="btn" onClick={() => setTaskPanel("chat")}>继续在 Chat 中补充</button>
+          </div>}
+          {taskPanel === "chat" && <div className="task-analysis-chat">
+            <header className="task-chat-header">
+              <div><h2>任务对话</h2><small>{currentExecution?.context?.strategy?.name || activeProject?.name || "当前工作区"}</small></div>
+              {executions.length > 0 && <details className="chat-task-tools">
+                <summary>操作已有任务</summary>
+                <div className="chat-task-actions">
+              <label>选择任务<select value={chatTaskId} onChange={(event) => setChatTaskId(event.target.value)}>
+                <option value="">选择当前项目中的任务</option>
+                {executions.map((item) => <option key={item.id} value={item.id}>{executionDisplayTitle(item.title, item)}</option>)}
+              </select></label>
+              {chatTask && <>
+                <button type="button" className="btn" onClick={() => setSelectedExecution(chatTask.id)}>打开任务</button>
+                <button type="button" className="btn" onClick={() => duplicateExecution(chatTask)}>复用为草稿</button>
+                {["failed", "cancelled", "interrupted"].includes(chatTask.status) && <button type="button" className="btn" onClick={() => retryExecution(chatTask)}>生成重试草稿</button>}
+                {["queued", "running"].includes(chatTask.status) && <button type="button" className="btn" onClick={() => {
+                  if (window.confirm(`停止任务“${executionDisplayTitle(chatTask.title, chatTask)}”？`)) void changeExecution(chatTask, "cancel");
+                }}>停止任务</button>}
+              </>}
+                </div>
+              </details>}
+            </header>
+            <p className="chat-strategy-link">{linkedStrategy
+              ? `本轮优化「${linkedStrategy.path?.join(" / ") || linkedStrategy.name}」。验证后将结论回写到来源策略。`
+              : "如果确认这是新业务线，验证后请从执行结果生成新策略。"}</p>
+            <div className="task-analysis-history" ref={chatHistoryRef} role="log" aria-label="任务对话记录">
+              {!analysisTurns.length && !workflowAiBusy && <div className="task-chat-empty">
+                <div className="task-chat-portal" aria-hidden="true"><span className="sidebar-mascot" /></div>
+                <h3>想解决什么问题？</h3>
+                <p>告诉 AI 你看到的现象、想达到的结果，或者手头有哪些样本。</p>
+              </div>}
+              {analysisTurns.map((turn, index) => <div className="task-analysis-turn" key={index}>
+                <div className="task-analysis-user">
+                  <div className="task-message-meta">
+                    <small>你</small>
+                    <button type="button" className="chat-edit-message" onClick={() => {
+                      setAnalysisMessage(turn.input);
+                      chatInputRef.current?.focus();
+                    }}>编辑重发</button>
+                  </div>
+                  <p>{turn.input}</p>
+                  {turn.delivery === "pending" && <small role="status">正在等待回复…</small>}
+                  {turn.delivery === "failed" && <small role="alert">{turn.error || "发送失败，可以编辑重发"}</small>}
+                </div>
+                {!turn.delivery && <div className="task-analysis-ai"><small>{turn.executor ? executors.find((item) => item.id === turn.executor)?.name || turn.executor : "AI 分析"}{turn.resumed ? " · 已续接会话" : ""}</small><p>{turn.reply}</p></div>}
+              </div>)}
+              {strategyPromptProposal && <section className="task-chat-strategy-change">
+                <b>策略变更建议</b>
+                <p>{strategyPromptProposal.reason}</p>
+                <details><summary>查看修改前后</summary>
+                  <p>修改前</p><pre>{strategyPromptProposal.before}</pre>
+                  <p>修改后</p><pre>{strategyPromptProposal.prompt}</pre>
+                </details>
+                <button type="button" className="btn primary" disabled={applyingStrategyPrompt || workflowAiBusy} onClick={applyStrategyPromptProposal}>{applyingStrategyPrompt ? "正在应用…" : "应用到关联策略"}</button>
+              </section>}
+              {workflowProposal && <div className="task-chat-proposal">
+                <span><FileCheck2 size={15} />{prompt.trim() ? "任务卡补充建议" : "任务卡建议"}</span>
+                <button type="button" className="btn" disabled={workflowAiBusy} onClick={applyWorkflowProposal}>{!canEditTaskCard ? "生成下一版任务卡" : prompt.trim() ? "补充任务卡" : "生成任务卡"}</button>
+                {!executionIsActive && <div className="chat-task-actions">
+                  <button type="button" className="btn primary" disabled={workflowAiBusy || chatRunBusy} onClick={startFromChat}>按当前权限执行</button>
+                </div>}
+
+              </div>}
+            </div>
+            {!canEditTaskCard && currentExecution && <div className="chat-run-status">
+              <span>本轮执行 · {currentExecution.status}{currentExecution.error ? ` · ${currentExecution.error}` : ""}</span>
+              <button type="button" className="btn" onClick={() => setTaskPanel("run")}>查看运行记录</button>
+            </div>}
+            <div className="task-chat-composer">
+              {analysisError ? <p role="alert">{analysisError}</p> : taskMessage && <small role="status">{taskMessage}</small>}
+              <form onSubmit={(event) => { event.preventDefault(); void analyzeWorkflow(); }}>
+                <textarea ref={chatInputRef} aria-label="给 AI 的消息" value={analysisMessage} onChange={(event) => setAnalysisMessage(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+                      event.preventDefault();
+                      void analyzeWorkflow();
+                    }
+                  }}
+                  placeholder={analysisTurns.length ? "补充条件、回答问题或调整方案" : "描述问题，让 AI 帮你拆解成任务"} rows={2} />
+                <div>
+                  <small>Enter 发送 · Shift+Enter 换行</small>
+                  <button type="submit" className="btn primary" disabled={workflowAiBusy || (!analysisMessage.trim() && (!prompt.trim() || analysisTurns.length > 0))}><Send size={14} />{analysisTurns.length ? "发送" : "分析任务"}</button>
+                </div>
+              </form>
+              <div className="chat-permission-row">
+                {executionPermissionControls}
+                <small>对话用于分析和补充。按当前权限执行时，授权随本轮任务保存。</small>
+              </div>
+            </div>
+          </div>}
+        </section>}
       </section>
 
       <div className="pane-resizer right" role="separator" aria-label="调整信息面板宽度" onPointerDown={(event) => resizePane(event, "right")} />
 
       <aside className="workspace-context">
-        <header><b>任务详情</b><small>随左侧任务切换</small></header>
-        {!currentExecution && <div className="task-context-empty"><Workflow size={22} /><b>尚未选择任务</b><small>新建或打开一个任务后，这里会呈现它自己的流程和信息。</small></div>}
+        <header><b>任务详情</b><small>{currentExecution ? detailStatus[currentExecution.status] : "新任务"}</small></header>
+        <section className="task-detail-summary">
+          <span><Terminal size={15} />本轮上下文</span>
+          {detailGoal && <p className="task-detail-goal">{detailGoal}</p>}
+          <dl>
+            <dt>项目</dt><dd title={activeProject?.path}>{activeProject?.name || "未选择项目"}</dd>
+            {linkedStrategy && <><dt>解决方案</dt><dd>{linkedStrategy.path?.join(" / ") || linkedStrategy.name}</dd></>}
+            <dt>执行器</dt><dd>{canEditTaskCard ? activeExecutor : currentExecution?.executor_id}</dd>
+            <dt>执行权限</dt><dd>{detailPermission}</dd>
+          </dl>
+        </section>
+        {detailResources.length > 0 && <section className="task-specific-resources">
+          <span><PackageCheck size={15} />本轮资源 · {detailResources.length}</span>
+          <ul className="task-detail-resources">{detailResources.slice(0, 5).map((resource) => <li key={resource.id}>
+            {resource.kind === "capability" ? <Boxes size={12} /> : <Database size={12} />}
+            <span>{resource.name}{resource.dataset_version && <small>数据集版本 · {resource.dataset_version.version}</small>}</span>
+          </li>)}</ul>
+          {detailResources.length > 5 && <details><summary>其余 {detailResources.length - 5} 项</summary><ul className="task-detail-resources">{detailResources.slice(5).map((resource) => <li key={resource.id}>{resource.name}</li>)}</ul></details>}
+        </section>}
+        {currentExecution && currentExecution.status !== "draft" && <section className="task-detail-outcome">
+          <span><FileCheck2 size={15} />执行结果</span>
+          {currentExecution.handoff_reason ? <p>{currentExecution.handoff_reason}</p>
+            : currentExecution.error ? <p>{currentExecution.error}</p>
+            : currentExecution.context?.metric_result ? <p>{currentExecution.context.metric_result.detail}</p>
+            : executionResult && <p>修改 {executionResult.changed_by_execution?.length ?? executionResult.newly_changed_files.length} 个文件{executionResult.exit_code != null ? ` · 退出码 ${executionResult.exit_code}` : ""}</p>}
+          <button type="button" onClick={() => setTaskPanel("run")}>查看运行记录</button>
+        </section>}
+        {currentExecution?.context?.dispatch_snapshot && <section className="task-detail-snapshot">
+          <details><summary>投递版本与数据摘要</summary>
+            <p><b>Git 提交</b> {currentExecution.context.dispatch_snapshot.git_revision || "未记录"}</p>
+            {currentExecution.context.dispatch_snapshot.datasets?.map((dataset) => <p key={dataset.name}>{dataset.name} · {dataset.group_count} 组 · <code title={dataset.digest}>{dataset.digest.slice(0, 12)}</code></p>)}
+          </details>
+        </section>}
         {currentExecution && <>
-          <section className="task-context-card"><span><Terminal size={15} />当前任务</span><strong>{currentExecution.title}</strong><small>{currentExecution.executor_id} · {currentExecution.permission_mode === "workspace_write" ? "允许修改" : "只读分析"} · {currentExecution.status}</small>{currentExecution.context?.strategy && <em>来自策略 · {currentExecution.context.strategy.name}</em>}</section>
-          <section className="task-workflow"><span><Workflow size={15} />任务实例流程</span><ol><li className="done"><i>1</i><b>配置</b><small>{currentExecution.context?.strategy ? "从策略生成本次任务实例" : "独立任务的资源与权限已确定"}</small></li><li className={["draft"].includes(currentExecution.status) ? "current" : "done"}><i>2</i><b>执行</b><small>{currentExecution.status === "draft" ? "等待确认运行" : `${currentExecution.executor_id} · ${currentExecution.status}`}</small></li><li className={currentExecution.status === "completed" ? "done" : ["failed", "cancelled", "interrupted"].includes(currentExecution.status) ? "failed" : "pending"}><i>3</i><b>结果与决策</b><small>{currentExecution.status === "completed" ? "已生成结果，可审查与设为基准" : ["failed", "cancelled", "interrupted"].includes(currentExecution.status) ? "需要重试或调整" : "执行后生成结果记录"}</small></li></ol></section>
-          {taskSpecificResources.length > 0 && <section className="task-specific-resources"><span><PackageCheck size={15} />任务专属资源 · {taskSpecificResources.length}</span><div>{taskSpecificResources.map((resource) => <em key={resource.id}>{resource.kind === "capability" ? <Boxes size={10} /> : <Database size={10} />}{resource.name}</em>)}</div><small>只列出与项目默认资源不同的内容</small></section>}
-          {executionLineage.length > 0 && <section className="execution-lineage"><span><GitBranch size={15} />任务迭代链 · {executionLineage.length}</span><div>{executionLineage.map((item, index) => <button className={`${item.is_current ? "current" : ""} ${item.is_baseline ? "baseline" : ""}`} onClick={() => setSelectedExecution(item.id)} key={item.id}><i className={item.status} /> <b>V{index + 1}</b><small>{item.status} · 修改 {item.changed_count} · {item.is_baseline ? "当前基准" : item.decision_status === "accepted" ? "历史保留" : item.decision_status === "rejected" ? "不采用" : "待观察"}</small></button>)}</div>{executionComparison && <article className="version-comparison"><header><b>与上一版本对比</b><small>{executionComparison.parent.status} → {executionComparison.current.status}</small></header><div><span className={executionComparison.prompt_changed ? "changed" : ""}>提示词 {executionComparison.prompt_changed ? "已调整" : "未变化"}</span><span className={executionComparison.permission_changed ? "changed" : ""}>权限 {executionComparison.permission_changed ? "已调整" : "未变化"}</span><span className={executionComparison.executor_changed ? "changed" : ""}>执行器 {executionComparison.executor_changed ? "已调整" : "未变化"}</span></div><p>修改文件 {executionComparison.parent.changed_count} → {executionComparison.current.changed_count} · 退出码 {executionComparison.parent.exit_code ?? "-"} → {executionComparison.current.exit_code ?? "-"}</p></article>}</section>}
+          {executionLineage.length > 1 && <section className="execution-lineage"><span><GitBranch size={15} />任务迭代链 · {executionLineage.length}</span><div>{executionLineage.map((item, index) => <button className={`${item.is_current ? "current" : ""} ${item.is_baseline ? "baseline" : ""}`} onClick={() => setSelectedExecution(item.id)} key={item.id}><i className={item.status} /> <b>V{index + 1}</b><small>{item.status} · 修改 {item.changed_count} · {item.is_baseline ? "当前基准" : item.decision_status === "accepted" ? "历史保留" : item.decision_status === "rejected" ? "不采用" : "待观察"}</small></button>)}</div>{executionComparison && <article className="version-comparison"><header><b>与上一版本对比</b><small>{executionComparison.parent.status} → {executionComparison.current.status}</small></header><div><span className={executionComparison.prompt_changed ? "changed" : ""}>提示词 {executionComparison.prompt_changed ? "已调整" : "未变化"}</span><span className={executionComparison.permission_changed ? "changed" : ""}>权限 {executionComparison.permission_changed ? "已调整" : "未变化"}</span><span className={executionComparison.executor_changed ? "changed" : ""}>执行器 {executionComparison.executor_changed ? "已调整" : "未变化"}</span></div><p>修改文件 {executionComparison.parent.changed_count} → {executionComparison.current.changed_count} · 退出码 {executionComparison.parent.exit_code ?? "-"} → {executionComparison.current.exit_code ?? "-"}</p></article>}</section>}
         </>}
       </aside>
-      {contextPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setContextPicker(null); }}><section className="context-picker"><header><span>{pickerIsCapability ? <Boxes size={18} /> : <Database size={18} />}<div><b>{pickerIsCapability ? "添加能力上下文" : "添加数据上下文"}</b><small>{contextPicker.startsWith("draft-") ? "仅调整当前迭代草稿，不修改项目默认资源" : "保存为项目默认资源，用于后续新任务"}</small></div></span><button onClick={() => setContextPicker(null)}><X size={15} /></button></header><label><Search size={14} /><input value={contextSearch} onChange={(event) => setContextSearch(event.target.value)} placeholder="检索名称、说明或类型" /></label><div className="context-option-list">{!contextLoading && visibleContextOptions.map((option) => { const selected = pickerSelectedContexts.some((item) => item.id === option.id); return <button className={selected ? "selected" : ""} onClick={() => toggleContext(option)} key={option.id}><i>{option.kind === "capability" ? <Boxes size={15} /> : <Database size={15} />}</i><span><b>{option.name}</b><small>{option.kind === "capability" ? `${option.type || "能力"} · ${option.invocation || "未填写调用方式"}` : option.kind === "dataset" ? "标准数据集" : "原始数据源"}</small><p>{option.summary}</p></span><em>{selected ? <Check size={14} /> : <Plus size={14} />}</em></button>; })}{contextLoading && <p className="context-picker-empty">正在整理资源上下文…</p>}{!contextLoading && visibleContextOptions.length === 0 && <p className="context-picker-empty">没有匹配的资源</p>}</div><footer><span>已选择 <b>{pickerSelectedContexts.length}</b> 项</span><button onClick={() => setContextPicker(null)}>完成</button></footer></section></div>}
+      {contextPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setContextPicker(null); }}><section className="context-picker"><header><span>{pickerIsCapability ? <Boxes size={18} /> : <Database size={18} />}<div><b>{pickerIsCapability ? "添加能力上下文" : "添加数据上下文"}</b><small>{contextPicker.startsWith("draft-") ? "选择本次任务使用的资源" : "保存为项目默认资源，用于后续新任务"}</small></div></span><button onClick={() => setContextPicker(null)}><X size={15} /></button></header><label><Search size={14} /><input value={contextSearch} onChange={(event) => setContextSearch(event.target.value)} placeholder="检索名称、说明或类型" /></label><div className="context-option-list">{!contextLoading && visibleContextOptions.map((option) => { const selected = pickerSelectedContexts.some((item) => item.id === option.id); return <button className={selected ? "selected" : ""} onClick={() => toggleContext(option)} key={option.id}><i>{option.kind === "capability" ? <Boxes size={15} /> : <Database size={15} />}</i><span><b>{option.name}</b><small>{option.kind === "capability" ? `${option.type || "能力"} · ${option.invocation || "未填写调用方式"}` : option.dataset_version ? "数据集版本" : option.kind === "dataset" ? "标准数据集" : "原始数据源"}</small><p>{option.summary}</p></span><em>{selected ? <Check size={14} /> : <Plus size={14} />}</em></button>; })}{contextLoading && <p className="context-picker-empty">正在整理资源上下文…</p>}{!contextLoading && visibleContextOptions.length === 0 && <p className="context-picker-empty">没有匹配的资源</p>}</div><footer><span>已选择 <b>{pickerSelectedContexts.length}</b> 项</span><button onClick={() => setContextPicker(null)}>完成</button></footer></section></div>}
       {projectPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProjectPicker(false); }}><section className="context-picker project-picker"><header><span><FolderTree size={18} /><div><b>添加本地项目</b><small>项目目录是 Agent 的固定工作范围，默认使用目录名</small></div></span><button onClick={() => setProjectPicker(false)}><X size={15} /></button></header><div className="project-fields"><label><span>项目名称（可选）</span><input value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder={projectPath ? projectPath.split(/[\\/]/).filter(Boolean).at(-1) : "默认使用目录名称"} /></label><label><span>项目目录</span><input value={projectPath} onChange={(event) => setProjectPath(event.target.value)} placeholder="选择或输入本地目录" /></label></div><nav><button disabled={!projectParent} onClick={() => projectParent && browseProjectDirectory(projectParent)}><ChevronLeft size={13} />上一级</button><button onClick={() => browseProjectDirectory()}><HardDrive size={13} />磁盘</button></nav><div className="project-directory-list">{!projectPath ? projectRoots.map((root) => <button onClick={() => browseProjectDirectory(root)} key={root}><HardDrive size={14} /><span>{root}</span><ChevronRight size={13} /></button>) : projectDirectories.length ? projectDirectories.map((entry) => <button onClick={() => browseProjectDirectory(entry.path)} key={entry.path}><Folder size={14} /><span>{entry.name}</span><ChevronRight size={13} /></button>) : <p>当前目录没有可见子目录，可直接添加此目录</p>}</div><footer><code>{projectPath || "请选择项目目录"}</code><button disabled={!projectPath} onClick={registerProject}>添加项目</button></footer></section></div>}
     </div>
   );
 }
 
-function StrategyLibrary({ openWorkspace }: { openWorkspace: () => void }) {
+interface StrategyPromptRevision {
+  id: string;
+  execution_id: string;
+  before_prompt: string;
+  after_prompt: string;
+  reason: string;
+  created_at: string;
+}
+
+function StrategyLibrary({ openWorkspace }: { openWorkspace: (projectId: string, executionId: string) => void }) {
+  const [historyStrategy, setHistoryStrategy] = useState<StrategyInfo>();
+  const [strategyHistory, setStrategyHistory] = useState<StrategyPromptRevision[]>([]);
+  const [historyState, setHistoryState] = useState<"loading" | "ready" | "error">("loading");
+
+  useEffect(() => {
+    if (!historyStrategy) return;
+    const request = new AbortController();
+    fetch(`/api/strategies/${historyStrategy.id}/prompt-changes`, { signal: request.signal })
+      .then((response) => response.ok ? response.json() : Promise.reject())
+      .then((payload: { items: StrategyPromptRevision[] }) => {
+        if (request.signal.aborted) return;
+        setStrategyHistory(payload.items);
+        setHistoryState("ready");
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setHistoryState("error");
+      });
+    return () => request.abort();
+  }, [historyStrategy]);
+
+  const openStrategyHistory = (strategy: StrategyInfo) => {
+    setStrategyHistory([]);
+    setHistoryState("loading");
+    setHistoryStrategy(strategy);
+  };
+
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [strategies, setStrategies] = useState<StrategyInfo[]>([]);
   const [projectId, setProjectId] = useState("");
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  const [form, setForm] = useState({ name: "", summary: "", prompt: "", executor_id: "codex", permission_mode: "read_only" as "read_only" | "workspace_write" });
+  const [expandedStrategies, setExpandedStrategies] = useState<Set<string>>(new Set());
+  const [strategyTargets, setStrategyTargets] = useState<Record<string, string>>({});
+  const [viewMode, setViewMode] = useState<"map" | "workflow">("workflow");
+  const [workflowExecutions, setWorkflowExecutions] = useState<ExecutionInfo[]>([]);
+  const [workflowStrategyId, setWorkflowStrategyId] = useState("");
+  const [workflowExecutionId, setWorkflowExecutionId] = useState("");
+  const emptyForm = { name: "", summary: "", prompt: "", executor_id: "codex", permission_mode: "read_only" as "read_only" | "workspace_write", strategy_kind: "main" as "main" | "child" | "special", parent_strategy_id: "", method_summary: "", outputs: "" };
+  const [form, setForm] = useState(emptyForm);
   const loadStrategies = (activeProjectId = projectId) => fetch(`/api/strategies${activeProjectId ? `?project_id=${encodeURIComponent(activeProjectId)}` : ""}`).then(async (response) => {
     const payload = await response.json().catch(() => ({})) as { items?: StrategyInfo[]; detail?: string };
     if (!response.ok) throw new Error(payload.detail || "策略读取失败");
-    setStrategies(payload.items || []);
+    const items = payload.items || [];
+    setStrategies(items);
+    setWorkflowStrategyId((current) => current && items.some((item) => item.id === current) ? current : items.find((item) => item.strategy_kind === "main")?.id || "");
+  });
+  const loadWorkflowExecutions = (activeProjectId = projectId) => fetch(`/api/executions${activeProjectId ? `?project_id=${encodeURIComponent(activeProjectId)}` : ""}`).then(async (response) => {
+    const payload = await response.json().catch(() => ({})) as { items?: ExecutionInfo[] };
+    setWorkflowExecutions(payload.items || []);
   });
   useEffect(() => {
     fetch("/api/projects").then((response) => response.json()).then((payload: { items: ProjectInfo[] }) => {
       setProjects(payload.items || []);
       const first = payload.items?.[0]?.id || "";
       setProjectId(first);
-      return loadStrategies(first);
+      return Promise.all([loadStrategies(first), loadWorkflowExecutions(first)]);
     }).catch(() => setMessage("策略与项目读取失败"));
   }, []);
   async function createStrategy() {
@@ -739,43 +1499,110 @@ function StrategyLibrary({ openWorkspace }: { openWorkspace: () => void }) {
     const project = projects.find((item) => item.id === projectId);
     const response = await fetch("/api/strategies", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...form, project_id: projectId, context: project?.context || { resources: [] } }),
+      body: JSON.stringify({ ...form, project_id: projectId, parent_strategy_id: form.strategy_kind === "main" ? null : form.parent_strategy_id, outputs: form.outputs.split(/[,，\n]/).map((item) => item.trim()).filter(Boolean), context: project?.context || { resources: [] } }),
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) { setMessage(payload.detail || "策略保存失败"); setBusy(false); return; }
-    setForm({ name: "", summary: "", prompt: "", executor_id: "codex", permission_mode: "read_only" });
+    setForm(emptyForm);
     setOpen(false); setMessage("策略已保存，可随时再次生成任务"); await loadStrategies(projectId); setBusy(false);
   }
   async function instantiate(strategy: StrategyInfo) {
-    setBusy(true); setMessage("正在按策略生成任务草稿...");
+    setBusy(true); setMessage("正在把策略带入新 Chat...");
     const response = await fetch(`/api/strategies/${strategy.id}/instantiate`, { method: "POST" });
-    if (!response.ok) { const payload = await response.json().catch(() => ({})); setMessage(payload.detail || "任务草稿生成失败"); setBusy(false); return; }
-    setMessage("已生成任务草稿"); setBusy(false); openWorkspace();
+    const payload = await response.json().catch(() => ({})) as { id?: string; detail?: string };
+    if (!response.ok || !payload.id) { setMessage(payload.detail || "优化任务生成失败"); setBusy(false); return; }
+    setMessage(`已打开策略 Chat：${strategy.name}，等待补充本轮具体任务`); setBusy(false); openWorkspace(strategy.project_id, payload.id);
   }
   async function remove(strategy: StrategyInfo) {
     if (!window.confirm(`确定删除策略“${strategy.name}”？已生成的任务记录不会删除。`)) return;
     await fetch(`/api/strategies/${strategy.id}`, { method: "DELETE" });
     await loadStrategies(projectId);
   }
+  async function removeProject() {
+    if (!activeProject) return;
+    if (!window.confirm(`从 VisPraxis 移除项目“${activeProject.name}”？该项目的策略、Chat 任务和本地执行日志会一并删除，但不会删除项目源代码。`)) return;
+    setBusy(true); setMessage("");
+    const response = await fetch(`/api/projects/${activeProject.id}`, { method: "DELETE" });
+    const payload = await response.json().catch(() => ({})) as { detail?: string };
+    if (!response.ok) { setMessage(payload.detail || "项目移除失败"); setBusy(false); return; }
+    const remaining = projects.filter((item) => item.id !== activeProject.id);
+    const nextId = remaining[0]?.id || "";
+    setProjects(remaining);
+    setProjectId(nextId);
+    setStrategies([]);
+    setExpandedStrategies(new Set());
+    if (nextId) await loadStrategies(nextId);
+    setMessage(`已移除项目“${activeProject.name}”，项目源代码未受影响`);
+    setBusy(false);
+  }
   const activeProject = projects.find((item) => item.id === projectId);
-  return <div className="strategy-page">
-    <section className="strategy-hero"><div><small>REPEATABLE AGENT RECIPE</small><h2>策略库</h2><p>把已经验证的大致流程、默认资源和执行权限固化下来。每次使用都会生成新的任务草稿，策略本身保持稳定。</p></div><button className="btn primary" onClick={() => setOpen(true)}><Plus size={14} />创建策略</button></section>
-    <section className="strategy-toolbar"><label><FolderTree size={14} /><span>当前项目</span><select value={projectId} onChange={(event) => { setProjectId(event.target.value); loadStrategies(event.target.value); }}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select></label><span>{activeProject?.path || "尚未配置项目"}</span><em>{strategies.length} 个策略</em></section>
+  const mainStrategies = strategies.filter((item) => item.strategy_kind === "main");
+  const childStrategies = strategies.filter((item) => item.strategy_kind === "child");
+  const specialStrategies = strategies.filter((item) => item.strategy_kind === "special");
+  const workflowMain = mainStrategies.find((item) => item.id === workflowStrategyId) || mainStrategies[0];
+  const workflowChildren = workflowMain ? strategies.filter((item) => item.parent_strategy_id === workflowMain.id) : [];
+  const workflowRuns = workflowMain ? workflowExecutions.filter((item) => item.context?.strategy?.main_id === workflowMain.id || item.context?.strategy?.id === workflowMain.id) : [];
+  const latestWorkflowRun = workflowRuns.find((item) => item.id === workflowExecutionId) || workflowRuns[0];
+  const openCreate = (kind: "main" | "child" | "special" = "main", parent = "") => { setForm({ ...emptyForm, strategy_kind: kind, parent_strategy_id: parent }); setOpen(true); };
+  const strategyNode = (strategy: StrategyInfo) => <article className={`strategy-node ${strategy.strategy_kind}`} key={strategy.id}>
+    <header><i>{strategy.strategy_kind === "special" ? <WandSparkles size={16} /> : <GitBranch size={16} />}</i><span><small>{strategy.strategy_kind === "special" ? "特殊情况" : "question 小类"}</small><h4>{strategy.name}</h4></span><button title="删除策略" onClick={() => remove(strategy)}><Trash2 size={12} /></button></header>
+    <p>{strategy.summary || strategy.prompt}</p>
+    <dl><div><dt>当前处理</dt><dd>{strategy.method_summary || "待执行时结合项目分析"}</dd></div><div><dt>关联数据</dt><dd>{strategy.context?.resources?.[0]?.summary || "尚未匹配"}</dd></div></dl>
+    <footer><span>{strategy.executor_id} · 记忆 {strategy.learnings?.length || 0}</span><button type="button" onClick={() => openStrategyHistory(strategy)}>变更记录</button><button disabled={busy} onClick={() => instantiate(strategy)}><Send size={11} />进入 Chat</button></footer>
+  </article>;
+  return <div className={`strategy-page ${viewMode}-mode`}>
+    <section className="strategy-hero"><div><small>PROJECT STRATEGY WORKFLOW</small><h2>{viewMode === "workflow" ? "项目 Workflow" : "项目解决方案"}</h2><p>{viewMode === "workflow" ? "从策略入口追踪到 Chat 任务、Agent 执行、验证产出与策略沉淀；节点只呈现关键状态，细节按需展开。" : "按项目自身的业务大类与 question 小类呈现代码、标准数据、当前处理方式和产出；技术方法只是节点属性，不改变项目分类边界。"}</p></div><div className="strategy-view-actions"><span><button className={viewMode === "workflow" ? "active" : ""} onClick={() => setViewMode("workflow")}><Workflow size={13} />Workflow</button><button className={viewMode === "map" ? "active" : ""} onClick={() => setViewMode("map")}><GitBranch size={13} />策略地图</button></span><button className="btn primary" onClick={() => openCreate()}><Plus size={14} />创建业务大类</button></div></section>
+    <section className="strategy-toolbar"><label><FolderTree size={14} /><span>当前项目</span><select value={projectId} onChange={(event) => { setProjectId(event.target.value); setStrategies([]); setWorkflowExecutions([]); setWorkflowExecutionId(""); Promise.all([loadStrategies(event.target.value), loadWorkflowExecutions(event.target.value)]); }}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select></label><span>{activeProject?.path || "尚未配置项目"}</span>{activeProject && <button className="strategy-project-remove" title="移除当前项目" disabled={busy} onClick={removeProject}><Trash2 size={13} />移除项目</button>}</section>
+    <section className="strategy-overview"><article><strong>{mainStrategies.length}</strong><span>业务大类</span></article><article><strong>{childStrategies.length}</strong><span>question 小类</span></article><article><strong>{specialStrategies.length}</strong><span>特殊情况</span></article><article><strong>{strategies.filter((item) => item.context?.resources?.length).length}</strong><span>已匹配数据</span></article></section>
     {message && <div className="strategy-message"><CircleCheck size={14} />{message}</div>}
-    <div className="strategy-grid">{strategies.map((strategy) => <article key={strategy.id}>
-      <header><i><Workflow size={18} /></i><span><small>{strategy.executor_id} · {strategy.permission_mode === "workspace_write" ? "允许修改" : "只读分析"}</small><h3>{strategy.name}</h3></span><button title="删除策略" onClick={() => remove(strategy)}><Trash2 size={13} /></button></header>
-      <p>{strategy.summary || "已固化流程，可按相同资源配置重复生成任务。"}</p>
-      <div className="strategy-prompt"><small>核心流程</small><span>{strategy.prompt}</span></div>
-      <footer><span><Database size={12} />{strategy.context?.resources?.filter((item) => item.kind !== "capability").length || 0} 数据</span><span><Boxes size={12} />{strategy.context?.resources?.filter((item) => item.kind === "capability").length || 0} 能力</span><button disabled={busy} onClick={() => instantiate(strategy)}><Play size={12} />生成任务草稿</button></footer>
-    </article>)}{!strategies.length && <section className="strategy-empty"><Workflow size={24} /><b>当前项目还没有策略</b><span>先固化一个常用流程，之后可以不限次数生成独立任务。</span><button className="btn primary" onClick={() => setOpen(true)}><Plus size={13} />创建第一个策略</button></section>}</div>
+    {viewMode === "workflow" && workflowMain && <section className="project-workflow-board">
+      <aside className="workflow-runs"><header><span><Activity size={15} /><b>流程实例</b></span><small>{workflowRuns.length} 次运行</small></header><label><small>业务流程</small><select value={workflowMain.id} onChange={(event) => { setWorkflowStrategyId(event.target.value); setWorkflowExecutionId(""); }}>{mainStrategies.map((strategy) => <option value={strategy.id} key={strategy.id}>{strategy.name}</option>)}</select></label><div>{workflowRuns.slice(0, 8).map((run) => <button className={latestWorkflowRun?.id === run.id ? "active" : ""} onClick={() => setWorkflowExecutionId(run.id)} key={run.id}><i className={run.status} /><span><b>{executionDisplayTitle(run.title, run)}</b><small>{run.executor_id} · {run.status}</small></span><ChevronRight size={12} /></button>)}{workflowRuns.length === 0 && <p>还没有运行实例。先从 Chat 描述具体任务，或把当前策略带入 Chat。</p>}</div><button className="workflow-new-run" onClick={() => instantiate(workflowMain)}><Plus size={12} />新建流程实例</button></aside>
+      <div className="workflow-canvas"><header><span><small>执行流程 · {activeProject?.name}</small><h3>{workflowMain.name}</h3></span><div><em className={latestWorkflowRun?.status || "idle"}>{latestWorkflowRun?.status || "未运行"}</em><button onClick={() => instantiate(workflowMain)}><Send size={12} />带入 Chat</button></div></header>
+        <div className={`workflow-diagram status-${latestWorkflowRun?.status || "idle"}`}>
+          <div className="workflow-live-status"><i /><span><small>当前流转</small><b>{!latestWorkflowRun ? "等待任务触发" : latestWorkflowRun.status === "draft" ? "等待补充任务并授权" : ["queued", "starting", "running", "stopping"].includes(latestWorkflowRun.status) ? "Agent 正在执行" : latestWorkflowRun.status === "completed" ? "执行完成，等待决策沉淀" : "执行异常，等待调整或人工介入"}</b></span></div>
+          <section className="workflow-lane trigger-lane"><header><span>触发</span><small>任务从哪里开始</small></header><div className="workflow-trigger-stack"><article className={`flow-node compact ${latestWorkflowRun ? "done" : "active"}`}><i><Send size={14} /></i><span><small>人工触发</small><b>Chat 任务指令</b><p>{latestWorkflowRun ? executionDisplayTitle(latestWorkflowRun.title, latestWorkflowRun) : "描述问题、新数据与目标"}</p></span></article><article className="flow-node compact muted"><i><Radio size={14} /></i><span><small>自动触发 · 待接入</small><b>监控 / Webhook</b><p>通过率、数据变化或外部告警</p></span></article></div><em className="flow-down"><ArrowRight size={17} /></em></section>
+          <section className="workflow-lane plan-lane"><header><span>规划与装配</span><small>AI 根据项目状态形成执行契约</small></header><div className="flow-row"><article className={`flow-node ${latestWorkflowRun ? "done" : ""}`}><i><GitBranch size={15} /></i><span><small>策略匹配</small><b>{workflowMain.name}</b><p>{workflowChildren.length} 个可匹配小类 · 不改变项目分类边界</p></span></article><em><ArrowRight size={17} /></em><article className={`flow-node ${latestWorkflowRun ? "done" : ""}`}><i><Database size={15} /></i><span><small>上下文装配</small><b>代码 + 标准数据 + 记忆</b><p>{latestWorkflowRun?.context?.resources?.length || 0} 项任务资源 · Agent 按需调用能力</p></span></article><em><ArrowRight size={17} /></em><article className={`flow-node ${latestWorkflowRun ? latestWorkflowRun.status === "draft" ? "active" : "done" : ""}`}><i><FileCheck2 size={15} /></i><span><small>执行契约</small><b>{latestWorkflowRun ? "任务边界已形成" : "等待具体任务"}</b><p>目标、证据、权限、验证方式与预期产出</p></span></article></div><em className="flow-down"><ArrowRight size={17} /></em></section>
+          <section className="workflow-lane execute-lane"><header><span>执行与验证</span><small>执行器产出证据，评价结果决定后续路径</small></header><div className="flow-row execution-row"><article className={`flow-node ${latestWorkflowRun?.status === "completed" ? "done" : latestWorkflowRun?.status || "idle"}`}><i><Bot size={15} /></i><span><small>Agent 执行</small><b>{latestWorkflowRun ? `${latestWorkflowRun.executor_id} · ${latestWorkflowRun.status}` : "尚未执行"}</b><p>{latestWorkflowRun?.permission_mode === "workspace_write" ? "允许在项目工作区落地修改" : "只读分析或等待授权"}</p></span></article><em><ArrowRight size={17} /></em><article className={`flow-node ${latestWorkflowRun?.status === "completed" ? "done" : ["failed", "cancelled", "interrupted"].includes(latestWorkflowRun?.status || "") ? "failed" : ""}`}><i><TestTube2 size={15} /></i><span><small>验证产出</small><b>{latestWorkflowRun?.status === "completed" ? "已生成验证证据" : "等待测试与结果"}</b><p>代码差异、参数、测试结果、结论与执行日志</p></span></article><em><ArrowRight size={17} /></em><article className={`flow-decision ${latestWorkflowRun?.status === "completed" ? "active" : ""}`}><span>结果<br />有效？</span></article></div></section>
+          <section className="workflow-outcomes"><article className={`flow-outcome success ${latestWorkflowRun?.decision_status === "accepted" ? "active" : ""}`}><i><CircleCheck size={15} /></i><span><small>有效</small><b>沉淀策略与任务记忆</b><p>{workflowMain.learnings?.length || 0} 条记忆 · 保留版本快照与产出</p></span></article><article className={`flow-outcome retry ${latestWorkflowRun?.decision_status === "rejected" ? "active" : ""}`}><i><RefreshCw size={15} /></i><span><small>无效 / 证据不足</small><b>调整方案并重试</b><p>回到规划装配，不覆盖已有策略版本</p></span></article><article className="flow-outcome manual"><i><CircleAlert size={15} /></i><span><small>缺少数据或权限</small><b>请求人工介入</b><p>补充标准数据、授权或业务判断后继续</p></span></article></section>
+        </div>
+        <footer><span><Archive size={13} />Workflow 展示任务生命周期；业务分组在解决方案中管理</span>{latestWorkflowRun && <button onClick={() => openWorkspace(workflowMain.project_id, latestWorkflowRun.id)}>打开当前实例<ArrowRight size={11} /></button>}</footer>
+      </div>
+    </section>}
+    <div className="strategy-workflows">{mainStrategies.map((strategy) => { const children = strategies.filter((item) => item.parent_strategy_id === strategy.id && item.strategy_kind === "child"); const specials = strategies.filter((item) => item.parent_strategy_id === strategy.id && item.strategy_kind === "special"); const expanded = expandedStrategies.has(strategy.id); const nodes = [...children, ...specials]; const visibleNodes = expanded ? nodes : nodes.slice(0, 6); const targetId = strategyTargets[strategy.id] || strategy.id; const target = strategies.find((item) => item.id === targetId) || strategy; return <section className="strategy-workflow" key={strategy.id}><article className="strategy-main-node"><header><i><Workflow size={19} /></i><span><small>业务大类 · {strategy.executor_id}</small><h3>{strategy.name}</h3></span><button title="删除业务大类及其 question" onClick={() => remove(strategy)}><Trash2 size={13} /></button></header><p>{strategy.summary || "项目中的稳定业务边界"}</p><div><span><b>当前处理</b>{strategy.method_summary || "由项目实现与执行结果动态归纳"}</span><span><b>主要产出</b>{strategy.outputs?.length ? strategy.outputs.join(" · ") : "尚未定义"}</span></div><footer><button type="button" onClick={() => openStrategyHistory(strategy)}>变更记录</button><span><Database size={12} />{strategy.context?.resources?.filter((item) => item.kind !== "capability").length || 0} 数据</span><span><Boxes size={12} />{strategy.context?.resources?.filter((item) => item.kind === "capability").length || 0} 能力</span><button onClick={() => openCreate("child", strategy.id)}><Plus size={11} />question</button><button onClick={() => openCreate("special", strategy.id)}><Sparkles size={11} />特殊情况</button><label className="strategy-run-target"><span>优化目标</span><select value={targetId} onChange={(event) => setStrategyTargets((current) => ({ ...current, [strategy.id]: event.target.value }))}><option value={strategy.id}>整个 {strategy.name}</option>{children.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}{specials.map((item) => <option value={item.id} key={item.id}>特殊：{item.name}</option>)}</select></label><button className="run" disabled={busy} onClick={() => instantiate(target)}><Play size={11} />发起优化</button></footer></article><div className="strategy-branches"><header><span>question {children.length}</span><span>特殊情况 {specials.length}</span>{nodes.length > 6 && <button onClick={() => setExpandedStrategies((current) => { const next = new Set(current); if (expanded) next.delete(strategy.id); else next.add(strategy.id); return next; })}>{expanded ? "收起" : `展开全部 ${nodes.length}`}</button>}</header>{nodes.length ? <div>{visibleNodes.map(strategyNode)}</div> : <p>尚未识别小类；应按项目中的业务标识、question 或 Handler 边界继续分析。</p>}</div></section>; })}{!mainStrategies.length && <section className="strategy-empty"><Workflow size={24} /><b>当前项目还没有业务策略</b><span>先识别项目自身的大类，再从 question、Handler 或配置中提取小类。</span><button className="btn primary" onClick={() => openCreate()}><Plus size={13} />创建第一个大类</button></section>}</div>
+    {historyStrategy && <div className="import-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) setHistoryStrategy(undefined);
+    }}>
+      <section className="strategy-editor strategy-history-panel" role="dialog" aria-modal="true" aria-label="策略变更记录">
+        <header><span><b>策略变更记录</b><small>{historyStrategy.name}</small></span>
+          <button type="button" className="btn" aria-label="关闭策略变更记录" onClick={() => setHistoryStrategy(undefined)}><X size={16} /></button>
+        </header>
+        <div className="strategy-history-list">
+          {historyState === "loading" && <p role="status">正在加载变更记录…</p>}
+          {historyState === "error" && <p role="alert">无法读取变更记录，请关闭后重试。</p>}
+          {historyState === "ready" && strategyHistory.length === 0 && <p>还没有从 Chat 应用的提示词变更。</p>}
+          {strategyHistory.map((change) => <article key={change.id}>
+            <header><b>{change.reason}</b><time dateTime={change.created_at}>{new Date(change.created_at).toLocaleString()}</time></header>
+            <details><summary>查看修改前后</summary>
+              <p>修改前</p><pre>{change.before_prompt}</pre>
+              <p>修改后</p><pre>{change.after_prompt}</pre>
+            </details>
+            <button type="button" className="btn" onClick={() => openWorkspace(historyStrategy.project_id, change.execution_id)}>打开来源 Chat</button>
+          </article>)}
+        </div>
+      </section>
+    </div>}
     {open && <div className="import-backdrop" onMouseDown={() => setOpen(false)}><section className="strategy-editor" onMouseDown={(event) => event.stopPropagation()}><header><span><small>新建稳定执行配方</small><h2>创建策略</h2><p>先固化必要信息；每次运行前仍可在工作台调整任务草稿。</p></span><button onClick={() => setOpen(false)}><X size={16} /></button></header><div>
-      <label><span>策略名称</span><input value={form.name} onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} placeholder="例如：geometry 参数优化" /></label>
+      <label><span>策略类型</span><select value={form.strategy_kind} onChange={(event) => setForm((current) => ({ ...current, strategy_kind: event.target.value as "main" | "child" | "special", parent_strategy_id: event.target.value === "main" ? "" : current.parent_strategy_id }))}><option value="main">主策略</option><option value="child">子策略</option><option value="special">特殊策略</option></select></label>
+      {form.strategy_kind !== "main" && <label><span>所属主策略</span><select value={form.parent_strategy_id} onChange={(event) => setForm((current) => ({ ...current, parent_strategy_id: event.target.value }))}><option value="">请选择</option>{mainStrategies.map((strategy) => <option value={strategy.id} key={strategy.id}>{strategy.name}</option>)}</select></label>}
+      <label><span>策略名称</span><input value={form.name} onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} placeholder="例如：geometry / question 名称" /></label>
       <label><span>管理说明（可选）</span><input value={form.summary} onChange={(event) => setForm((current) => ({ ...current, summary: event.target.value }))} placeholder="说明适用场景，便于后续查找" /></label>
+      <label className="wide"><span>优化方法</span><input value={form.method_summary} onChange={(event) => setForm((current) => ({ ...current, method_summary: event.target.value }))} placeholder="例如：样本分析 → 参数调优 → 回归测试；失败时转模型方案" /></label>
+      <label className="wide"><span>预期产出</span><input value={form.outputs} onChange={(event) => setForm((current) => ({ ...current, outputs: event.target.value }))} placeholder="代码参数、测试报告、训练数据（逗号分隔）" /></label>
       <label className="wide"><span>核心流程</span><textarea rows={8} value={form.prompt} onChange={(event) => setForm((current) => ({ ...current, prompt: event.target.value }))} placeholder="描述需要反复执行的步骤、判断依据、测试方式与预期产出。" /></label>
       <label><span>默认执行器</span><select value={form.executor_id} onChange={(event) => setForm((current) => ({ ...current, executor_id: event.target.value }))}><option value="codex">Codex CLI</option><option value="claude">Claude Code</option></select></label>
       <label><span>默认权限</span><select value={form.permission_mode} onChange={(event) => setForm((current) => ({ ...current, permission_mode: event.target.value as "read_only" | "workspace_write" }))}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></label>
       <aside><Database size={14} /><span><b>自动继承项目默认资源</b><small>{activeProject?.context?.resources?.length || 0} 项数据或能力引用；生成草稿后仍可单独调整。</small></span></aside>
-    </div><footer><button className="btn" onClick={() => setOpen(false)}>取消</button><button className="btn primary" disabled={busy || !form.name.trim() || !form.prompt.trim()} onClick={createStrategy}>{busy ? "保存中..." : "保存策略"}</button></footer></section></div>}
+    </div><footer><button className="btn" onClick={() => setOpen(false)}>取消</button><button className="btn primary" disabled={busy || !form.name.trim() || !form.prompt.trim() || (form.strategy_kind !== "main" && !form.parent_strategy_id)} onClick={createStrategy}>{busy ? "保存中..." : "保存策略"}</button></footer></section></div>}
   </div>;
 }
 
@@ -2268,6 +3095,8 @@ function IndexedImageBrowser() {
     if (branch) params.set("branch", branch);
     if (version) params.set("version", version);
     if (search) params.set("search", search);
+    if (strategy === "annotated") params.set("annotated_only", "true");
+    if (strategy === "groups") params.set("associated_only", "true");
     selectedStatuses.forEach((path) => params.append("status_path", path));
     fetch(`/api/data-sources/${sourceId}/assets?${params}`, { signal: controller.signal })
       .then((response) => response.json())
@@ -2281,7 +3110,7 @@ function IndexedImageBrowser() {
       .catch((error) => { if (error.name !== "AbortError") setAssets([]); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [sourceId, category, branch, version, page, search, selectedStatuses]);
+  }, [sourceId, category, branch, version, page, search, selectedStatuses, strategy]);
 
   useEffect(() => {
     if (!sourceId || !category || branch || !hierarchyInfo) { setBranchGroups([]); return; }
@@ -2289,6 +3118,8 @@ function IndexedImageBrowser() {
     setLoading(true);
     const params = new URLSearchParams({ category, limit_per_branch: "10" });
     if (search) params.set("search", search);
+    if (strategy === "annotated") params.set("annotated_only", "true");
+    if (strategy === "groups") params.set("associated_only", "true");
     selectedStatuses.forEach((path) => params.append("status_path", path));
     fetch(`/api/data-sources/${sourceId}/branch-previews?${params}`, { signal: controller.signal })
       .then((response) => response.json())
@@ -2301,7 +3132,7 @@ function IndexedImageBrowser() {
       }).catch((error) => { if (error.name !== "AbortError") setBranchGroups([]); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [sourceId, category, branch, hierarchyInfo, search, selectedStatuses]);
+  }, [sourceId, category, branch, hierarchyInfo, search, selectedStatuses, strategy]);
 
   useEffect(() => {
     if (!sourceId || !branch || version || !hierarchyInfo) { setVersionGroups([]); return; }
@@ -2310,6 +3141,8 @@ function IndexedImageBrowser() {
     const params = new URLSearchParams({ branch, limit_per_version: "10" });
     if (category) params.set("category", category);
     if (search) params.set("search", search);
+    if (strategy === "annotated") params.set("annotated_only", "true");
+    if (strategy === "groups") params.set("associated_only", "true");
     selectedStatuses.forEach((path) => params.append("status_path", path));
     fetch(`/api/data-sources/${sourceId}/version-previews?${params}`, { signal: controller.signal })
       .then((response) => response.json())
@@ -2322,18 +3155,19 @@ function IndexedImageBrowser() {
     }).catch((error) => { if (error.name !== "AbortError") setVersionGroups([]); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [sourceId, category, branch, version, hierarchyInfo, search, selectedStatuses]);
+  }, [sourceId, category, branch, version, hierarchyInfo, search, selectedStatuses, strategy]);
 
   const source = sources.find((item) => item.id === sourceId);
   const isCompanion = (asset: IndexedAsset) =>
     asset.role === "companion" || /_[0-9]+\.[^.]+$/i.test(asset.filename);
   const applyStrategy = (items: IndexedAsset[]) => items.filter((asset) => {
     if (strategy === "annotated") return Boolean(asset.xml) && !isCompanion(asset);
+    if (strategy === "groups") return Boolean(asset.xml || asset.companion_images.length) && !isCompanion(asset);
     return !isCompanion(asset);
   });
   const visibleAssets = applyStrategy(assets);
-  const groupedBranchVisible = branchGroups.map((group) => ({ ...group, items: applyStrategy(group.items) }));
-  const groupedVisible = versionGroups.map((group) => ({ ...group, items: applyStrategy(group.items) }));
+  const groupedBranchVisible = branchGroups.map((group) => ({ ...group, items: applyStrategy(group.items) })).filter((group) => !["annotated", "groups"].includes(strategy) || group.items.length > 0);
+  const groupedVisible = versionGroups.map((group) => ({ ...group, items: applyStrategy(group.items) })).filter((group) => !["annotated", "groups"].includes(strategy) || group.items.length > 0);
   const allVisible = category && !branch
     ? groupedBranchVisible.flatMap((group) => group.items)
     : branch && !version ? groupedVisible.flatMap((group) => group.items) : visibleAssets;
@@ -3697,15 +4531,15 @@ function CapabilityGallery() {
     <div className="stack">
       <section className="capability-intro">
         <div>
-          <small>统一能力管控</small>
-          <h2>全部能力</h2>
+          <small>全局 Agent 资产</small>
+          <h2>能力资产库</h2>
           <p>
-            集中配置模型、算法、脚本、工具与服务；业务页面从这里引用和调度。
+            集中积累模型、算法、脚本、工具与服务。所有项目均可由 Agent 按需检索调用，验证有效的新脚本和工具也沉淀到这里。
           </p>
         </div>
         <button className="btn primary" onClick={() => setOpen(true)}>
           <Plus size={14} />
-          接入能力
+          接入或生成能力
         </button>
       </section>
       <section className="cap-gallery-toolbar">
@@ -3722,7 +4556,7 @@ function CapabilityGallery() {
           <header><span><i className={`cap-icon type-${typeClass}`}>{(() => { const Icon = iconFor(type); return <Icon size={17} />; })()}</i><span><small>能力分类</small><h2>{type}</h2></span><em>{items.length} 项</em></span>{items.length > previewCount && <button className="btn" onClick={() => setExpandedTypes((current) => expanded ? current.filter((item) => item !== type) : [...current, type])}>{expanded ? "收起" : `展开其余 ${items.length - previewCount} 项`}<ChevronRight className={expanded ? "expanded" : ""} size={14} /></button>}</header>
           <div className="capability-grid">{visibleItems.map(capabilityCard)}</div>
         </section>; })}
-      </div> : <div className="capability-grid">{published.map(capabilityCard)}{!published.length && <div className="capability-empty"><Boxes size={22} /><b>暂无匹配能力</b><span>先接入来源并在“接入与适配”中审核发布，或调整当前筛选条件。</span></div>}</div>}
+      </div> : <div className="capability-grid">{published.map(capabilityCard)}{!published.length && <div className="capability-empty"><Boxes size={22} /><b>暂无匹配能力</b><span>可以接入现有来源，或让 Agent 将验证有效的脚本和工具保存到“接入与生成”。</span></div>}</div>}
       {open && (
         <CapabilityImport
           source={source}
