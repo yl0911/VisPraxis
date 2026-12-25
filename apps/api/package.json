@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
+    "install:dsh": "npm install --prefix data/dsh-runtime --save-exact node@24.24.0 @deepseek-ai/dsh@0.3.0-rc.4 --no-audit --no-fund",
     "dev": "python -m uvicorn app.main:app --host 127.0.0.1 --port 4101",
     "build": "python -m compileall -q app",
     "start": "python -m uvicorn app.main:app --host 127.0.0.1 --port 4101",

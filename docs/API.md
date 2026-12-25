@@ -13,6 +13,18 @@ VisPraxis API 基于 FastAPI，开发环境默认监听 `http://127.0.0.1:4101`�
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/executors` | 探测本机已登记的 CLI 执行器 |
+| `GET` | `/api/executors/codex/models` | 查询 Codex 模型和推理强度 |
+| `GET` / `POST` | `/api/projects` | 查询或登记本地项目 |
+| `PUT` | `/api/projects/{project_id}/context` | 更新项目上下文 |
+| `POST` | `/api/chat/{executor_id}` | 调用原生 CLI，流式返回本轮事件 |
+| `POST` | `/api/workflow-drafts/analyze` | 从对话整理任务卡或方案变更草稿 |
+| `GET` | `/api/execution-families` | 按项目查询任务及版本组 |
+| `PUT` | `/api/executions/{execution_id}/draft` | 更新草稿配置 |
+| `POST` | `/api/executions/{execution_id}/enqueue` | 加入本地执行队列 |
+| `GET` | `/api/executions/{execution_id}/preflight` | 检查运行环境和资源 |
+| `GET` | `/api/executions/{execution_id}/lineage` | 查看任务版本链 |
+| `GET` | `/api/executions/{execution_id}/comparison` | 对比执行版本 |
+| `PUT` | `/api/executions/{execution_id}/decision` | 保存版本决策 |
 | `GET` | `/api/executions` | 获取本地任务草稿和历史执行记录 |
 | `POST` | `/api/executions` | 创建任务草稿，不会自动运行 |
 | `POST` | `/api/executions/{execution_id}/start` | 显式启动任务 |
@@ -37,6 +49,78 @@ Content-Type: application/json
 ```
 
 `permission_mode` 接受 `read_only` 和 `workspace_write`，默认为只读。服务端只允许启动已登记执行器，不接受任意 Shell 命令。任务事件写入 `events.jsonl`，完成后生成包含最终回答、任务前后文件哈希、新增/修改/删除分类、最多 100 个文件且最多 20 万字符的 Git 差异补丁，以及结构化任务记忆的 `result.json`。
+
+### 原生 Chat
+
+先用 `POST /api/projects` 登记目录，再用 `POST /api/executions` 创建带 `project_id` 的草稿。Chat 使用同一项目和任务的 ID。工作台发送第一条消息时会自动创建草稿。
+
+```http
+POST /api/chat/claude
+Content-Type: application/json
+
+{
+  "project_id": "项目ID",
+  "execution_id": "任务ID",
+  "message": "根据最近一小时的报表总结异常项",
+  "permission_mode": "read_only",
+  "monitor_id": "监控ID",
+  "monitor_query": "hourly_report"
+}
+```
+
+执行器取值为 `codex`、`claude` 或 `dsh`。前两者可传 `model` 和 `reasoning_effort`，DSH 使用本地设置。首次会话附带项目和方案参考，续接时复用相同任务、执行器和对话分支的会话。编辑重发可传新的 `chat_branch_id`（32 位小写十六进制）及 `retained_history`。传 `attach_context: true` 可主动附加任务和资源。
+
+可选的 `capability_ids` 最多 30 项。指定已发布脚本或在消息中点名脚本会附上调用说明。指定 `monitor_id` 时，平台在本轮调用前读取数据。报表可加 `monitor_at`，格式为 `YYYY-MM-DD HH:mm`。
+
+响应为 `application/x-ndjson`，逐行解析 `kind`。执行中可能收到 `started`、`tool`、`delta`、`message` 和 `heartbeat`。终止事件为 `result` 或 `error`。成功时读取 `payload.analysis`、`payload.resumed` 和 `payload.observation`。流内错误需检查事件内容。断开连接会请求取消本轮。
+
+### 队列与验收
+
+入队前在草稿的 `context.workflow` 填写非空的 `steps`、`acceptance` 和 `handoff`。下例同时配置了运行前触发和运行后验收。
+
+```json
+{
+  "steps": ["执行回归并写入指标文件"],
+  "acceptance": "回归精度达到 0.95",
+  "handoff": "数据不完整或回归失败时交给人工",
+  "monitor_trigger": {
+    "monitor_id": "单项数值监控ID",
+    "version": "监控版本",
+    "operator": "<",
+    "threshold": 0.9,
+    "interval_seconds": 60
+  },
+  "metric": {
+    "file": "reports/result.json",
+    "key": "accuracy",
+    "operator": ">=",
+    "threshold": 0.95
+  }
+}
+```
+
+触发规则可省略。配置时使用已发布的单项数值监控，间隔 5–86400 秒，支持 `<`、`<=`、`>`、`>=`。首次满足条件时执行一次。任务上下文中的 `monitor_check` 记录最近读数、错误及下次检查时间。入队时保存 Git、执行器和数据摘要。
+
+验收文件使用项目内相对路径，最大 64 KiB。JSON 顶层须有当前任务的 `execution_id` 和指定的有限数值字段。验收支持 `>=` 和 `<=`。候选方案入队验证必须配置指标。
+
+## 解决方案
+
+界面使用“解决方案”，API 沿用 `strategies`。主方案按业务分组，子方案对应项目实际注册的业务键。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` / `POST` | `/api/strategies` | 按项目查询或创建方案 |
+| `PUT` / `DELETE` | `/api/strategies/{strategy_id}` | 编辑或删除方案 |
+| `POST` | `/api/projects/{project_id}/strategy-partition/preview` | 让 Codex 只读分析业务分组、注册依据与数据匹配 |
+| `GET` / `PUT` | `/api/strategies/{strategy_id}/business-context` | 查询或更新源码、划分字段和数据映射 |
+| `GET` | `/api/strategies/{strategy_id}/children/preview` | 按主方案的 Python 来源检查缺失和未定位的子项 |
+| `POST` | `/api/strategies/{strategy_id}/children/fill` | 按预览版本补全指定子项 |
+| `POST` | `/api/strategies/{strategy_id}/instantiate` | 按方案创建独立任务草稿 |
+| `GET` | `/api/strategies/{strategy_id}/runs` | 查看关联执行记录 |
+| `POST` | `/api/strategies/{strategy_id}/learn/{execution_id}` | 记录执行结果 |
+| `GET` / `POST` | `/api/strategies/{strategy_id}/prompt-changes` | 查看历史或提交提示词变更 |
+
+划分预览接受 `scope` 和可选的同项目主方案 `reference_strategy_id`。使用参考方案时必须填写目标范围。预览只返回候选和待核实项。补全时提交预览返回的 `version`、`revision` 与 `keys`，来源变化后需重新预览。提交提示词变更时提供 `execution_id`、当前 `version`、`prompt` 和 `reason`。
 
 ## 数据源
 
@@ -219,6 +303,9 @@ Content-Type: application/json
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/capabilities` | 获取所有能力及状态 |
+| `GET` | `/api/capabilities/search` | 按状态、类型、用途、分组和关键词分页检索 |
+| `POST` | `/api/capabilities/cli/suggest` | 从本地 Python 入口提取命令模板与参数 |
+| `GET` | `/api/capabilities/{capability_id}/cli` | 获取已发布能力的调用说明和待补全项 |
 | `GET` | `/api/capabilities/taxonomy` | 获取能力类型与推荐分类词表 |
 | `POST` | `/api/capabilities/analyze` | 扫描来源并使用可选 LLM 分析能力 |
 | `POST` | `/api/capabilities/import` | 将分析结果保存为未审核能力 |
@@ -252,7 +339,21 @@ Content-Type: application/json
 }
 ```
 
-`source_type` 接受 `github`、`local`、`docs` 和 `service`。当前只有本地目录会扫描实际文件；其他来源类型保留接入定义，但抓取适配器尚未完成。
+`local` 支持本地目录和单个 Python 文件，`client` 扫描本地客户端目录，`github` 读取仓库，`skill` 和 `mcp` 读取本地配置。监控服务使用独立的 `/api/monitors` 接口。单个 Python 文件直接静态解析，目录和 GitHub 分析可使用配置的 AI 服务。
+
+### 补全 CLI 调用说明
+
+```http
+POST /api/capabilities/cli/suggest
+Content-Type: application/json
+
+{
+  "workdir": "D:\\code\\image-tools",
+  "entry": "scripts/report.py"
+}
+```
+
+入口必须在工作目录内。服务端只解析源码，返回 `cli` 和 `parameters`，由调用方确认后保存。常见 `argparse` 参数可自动识别，子命令和其他语言需手动配置。远程仓库须先准备本地副本。模板中的占位符需按真实输入替换。
 
 ### 修改能力
 
@@ -269,6 +370,14 @@ Content-Type: application/json
   "categories": ["图像处理", "数据清洗"],
   "runtime": "Python 3.11",
   "invocation": "CLI",
+  "cli": {
+    "workdir": "D:\\code\\image-tools",
+    "command": "python \"deduplicate.py\" --input <目录> --threshold <阈值>",
+    "effects": "写入去重报告",
+    "success": "退出码为 0 且报告可读取",
+    "notes": "先确认输入目录和阈值",
+    "evidence": "deduplicate.py"
+  },
   "entrypoints": ["deduplicate.py"],
   "inputs": ["图像目录"],
   "outputs": ["去重结果"],
@@ -277,6 +386,49 @@ Content-Type: application/json
   "status": "published"
 }
 ```
+
+提交 `cli` 时传入完整对象。调用说明查询返回环境、入口、参数、依赖、输入输出和 `missing` 列表。说明中只记录凭据的配置方式。
+
+## 监控服务
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/monitors` | 查询服务、版本、业务备注、路由和鉴权状态 |
+| `POST` | `/api/monitors/preview` | 试读单项数值，不保存 |
+| `POST` | `/api/monitors` | 创建服务；编辑时在查询参数中传 `monitor_id` 和 `version` |
+| `POST` | `/api/monitors/{monitor_id}/read` | 由平台代为鉴权并读取数据 |
+
+单项数值监控使用 `kind: "metric"`，填写 `name`、`url` 和点分隔的 `field`，例如 `metrics.accuracy`。可选 `token_env` 指定以 `VISPRAXIS_MONITOR_` 开头的 Bearer 环境变量名。保存时验证读数。两种监控都支持 `notes`。
+
+调用量监控使用 `kind: "usage"`。保存配置后单独试读。示例中的地址需替换为实际服务地址。
+
+```http
+POST /api/monitors
+Content-Type: application/json
+
+{
+  "kind": "usage",
+  "name": "调用量监控",
+  "url": "http://127.0.0.1:8080/api/v1",
+  "notes": "按业务日统计"
+}
+```
+
+可在编辑时提交 `api_key`。Windows 通过当前用户的 DPAPI 加密保存。地址相同时省略该字段可保留原 Key，变更地址需重新填写。健康接口无需凭据，其余接口使用 `X-API-Key`。服务清单只返回配置状态。
+
+| `query` | 上游 GET 路径（相对服务地址） | 用途 |
+| --- | --- | --- |
+| `health` | `/health` | 服务健康状态 |
+| `tasks` | `/tasks` | 下次运行时间与上次错误 |
+| `hourly_report` | `/reports/hourly_report` | 小时调用量 |
+| `night_report` | `/reports/night_report` | 夜间调用量 |
+| `daily_report` | `/reports/daily_report` | 每日调用量 |
+
+```http
+POST /api/monitors/{monitor_id}/read?query=hourly_report&at=2026-12-24%2010%3A05
+```
+
+报表可省略 `at` 查询最近时段，等待超时为 30 秒。健康、任务列表和单项数值超时为 4 秒。单项数值返回 `value`，调用量服务返回 `data`，两者均包含 `observed_at`。调用量报表用于查询和 Chat 分析，队列触发需要单项数值监控。
 
 ## AI 设置
 

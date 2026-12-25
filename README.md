@@ -4,7 +4,7 @@
 
 VisPraxis（视抉）是一个面向个人视觉业务项目的本地工作台。它将分散在目录、项目和运行环境中的图像数据、XML 标注、脚本、模型、服务与 CLI Agent 组织成可以快速浏览、比较、调用和追溯的项目上下文。
 
-VisPraxis 不重新实现通用 Agent。Codex CLI、Claude Code 等执行器负责完成任务；VisPraxis 负责准备数据和能力上下文、控制执行权限、呈现过程、保存结果，并逐步形成面向人的问题与决策记录。
+Codex CLI、Claude Code 和 DeepSeek Harness（DSH）负责分析、修改和测试。VisPraxis 将项目、标准数据、能力和方案关联到任务，管理授权和执行记录，让已验证的业务流程可以重复运行。
 
 当前处于本地 App 核心验证阶段，不包含登录、云端协作和远程调度。React 界面与本地 FastAPI 服务已经接入 Tauri 2 桌面窗口，开发模式可直接运行原生 App。
 
@@ -12,7 +12,7 @@ VisPraxis 不重新实现通用 Agent。Codex CLI、Claude Code 等执行器负�
 
 推荐仓库描述：
 
-> Local-first visual data and agent workspace — organize datasets and capabilities, run Codex or Claude Code tasks, and preserve execution evidence and decisions.
+> Local-first visual data and agent workspace for Codex, Claude Code and DSH, with reusable solutions, monitoring and execution history.
 
 推荐 Topics：
 
@@ -26,7 +26,7 @@ codex  claude-code  fastapi  react  local-first
 ```text
 VisPraxis 本机工作台
 ├── Agent 工作台
-│   ├── Codex CLI / Claude Code / 其他 CLI 探测
+│   ├── Codex CLI / Claude Code / DSH 会话与流式反馈
 │   ├── 本地任务草稿与持久化
 │   ├── 只读分析 / 允许修改权限
 │   ├── 多任务并行、停止与异常恢复
@@ -39,49 +39,56 @@ VisPraxis 本机工作台
 │   ├── 数据集与图像组浏览
 │   └── VOC XML 标注/编辑
 ├── 能力中心
-    ├── GitHub / 本地目录能力分析
-    ├── 模型、算法、脚本、工具和服务卡片
-    ├── 审核、发布、编辑与分类展示
-    └── 项目工具集引用
-└── 策略库
-    ├── 按项目固化稳定任务流程
-    ├── 保存默认数据、能力、执行器和权限
-    └── 重复生成相互独立的工作台任务草稿
+│   ├── GitHub / 本地目录 / Python 脚本分析
+│   ├── 脚本调用说明、Skill 与 MCP 配置
+│   └── 监控服务、报表查询和数值触发
+└── 解决方案
+    ├── 按项目源码划分主方案与子方案
+    ├── 关联业务依据、标准数据和默认权限
+    └── 生成任务、补全子方案与记录版本变更
 ```
 
 ## 核心原则
 
 - **本地优先**：项目代码、原始图像、标注、模型、执行记录和密钥默认留在本机。
 - **数据与执行分离**：数据中心负责事实资产，能力中心负责可复用能力，Agent 工作台按任务组合两者。
-- **执行器只是工具人**：平台不替代 Codex、Claude Code 等 CLI，只建立统一接入、权限和结果协议。
-- **先草稿、后运行**：输入任务只保存草稿，必须明确点击运行才启动 CLI。
+- **Chat 即时执行**：发送消息即调用选定的 CLI。任务卡用于保存可重复执行的步骤、验收条件和转人工条件。
 - **默认只读**：任务默认使用只读分析模式；只有明确选择“允许修改”才授予工作区写权限。
 - **过程可以略缩，结果必须留痕**：保存结构化事件、最终回答、退出码、任务前后文件哈希和结果摘要。
 - **不把已有改动算给 Agent**：执行前后分别采集工作区状态，通过哈希判断本次任务真正修改的文件。
 
 ## Agent 工作台
 
+### 从对话到无人值守
+
+1. **选择项目**。导入本地目录后新建 Chat，或从解决方案打开已关联业务的任务。新业务可以先在 Chat 中分析，验证后从运行记录生成方案。
+2. **在 Chat 中工作**。选择 CLI 和授权，发送问题或修改要求。可以停止本轮、编辑重发或继续追问。切换 CLI 时各自保留会话。需要读取监控数据时，在发送前选择服务和接口。
+3. **整理任务卡**。将可重复的操作写成目标、步骤、验收条件和转人工条件。保存草稿、立即运行或加入值班队列。入队后由本地 API 调度，需保持服务运行。
+4. **核对运行记录**。查看执行事件、文件变化、验收结果和历史版本。对已关联的方案可在 Chat 中整理变更，手动发布或按授权和验收规则自动发布候选版本。
+
+单项数值监控可作为入队后的触发条件。平台按间隔读取，首次满足条件时执行一次。任务列表和调用量报表可供 Chat 分析，当前需要另设单项数值监控才能触发任务。
+
 ### 执行器发现
 
-本地服务通过 PATH 探测支持的 CLI。目前已适配：
+本地服务通过 PATH 探测 CLI，DSH 还支持项目内运行时。工作台切回窗口时刷新状态，窗口可见时每 10 秒重新检测。
 
 | 执行器 | 状态 | 执行协议 |
 | --- | --- | --- |
 | Codex CLI | 可用 | `codex exec --json` |
 | Claude Code | 可用 | `claude --print --output-format stream-json` |
-| DSH | 探测预留 | 尚未配置启动协议 |
+| DSH | 可用 | `dsh --profile headless --json` |
 
-不同任务可以选择不同 CLI，并可并行运行。VisPraxis 不接受前端传入的任意 Shell 命令，只能启动已登记的执行器。
+Codex 和 Claude Code 可在 Chat 中选择模型及推理强度。DSH 使用本地配置。不同任务可并行运行，平台只启动已登记的执行器。
 
 ### 权限模式
 
-- `read_only`：默认模式。Codex 使用只读沙箱，Claude Code 使用计划模式。
-- `workspace_write`：用户明确选择后启用。Codex 使用工作区写沙箱和自动审批审查，Claude Code使用默认权限模式。
-- 不提供绕过沙箱和权限检查的危险模式。
+- `read_only`：默认模式。Codex 与 DSH 使用只读模式，Claude Code 使用计划模式和 Read、Glob、Grep 工具。
+- `workspace_write`：用户明确选择后启用。Codex 与 DSH 使用工作区写模式，Claude Code 使用 acceptEdits。
+- 全权授权按项目保存，使用工作区写权限。候选方案自动发布还需要入队验证、指标通过和版本匹配。
 
 ### 本地任务记录
 
-任务元数据保存到 SQLite；每次执行的过程与结果单独写入本地目录：
+任务元数据和方案保存在 SQLite。Chat 历史按项目和任务保存在当前窗口的本地存储，CLI 会话标识和事件写在任务目录。保存任务卡时会附上近期对话。实际运行的记录如下：
 
 ```text
 apps/api/data/
@@ -126,29 +133,39 @@ App 或服务异常退出后，仍处于启动、运行或停止状态的任务�
 
 ## 能力中心
 
-能力中心统一管理：
+能力中心按静态资产、工具和动态服务组织模型、算法、脚本、Skill、MCP 配置、客户端和监控服务。导入的能力先进入预备清单，审核发布后可供 Chat 选择。目录和 GitHub 分析可使用已配置的 AI 服务。
 
-- 模型；
-- 算法；
-- 脚本；
-- 工具；
-- 服务；
-- 后续加入的 Agent 执行器和模型训练方案。
+### 脚本调用说明
 
-GitHub 仓库或本地目录接入时，分析优先读取启动文件、CLI、包入口、服务入口和关键依赖，不会把所有说明文档机械拆成独立能力。能力经过未审核、已发布、已停用和已删除状态流转后，可被项目工具集引用。
+在「接入与生成」中填写本地目录或单个 Python 文件路径。单文件直接静态解析，常见的 `argparse` 定义可生成命令模板和参数说明。已有脚本可在「能力资产 → 编辑配置」中填写本地工作目录、核对入口，点击「从入口补全」。GitHub 来源需先准备本地副本。
+
+保存前检查解释器、依赖、输入输出和参数占位符，补充执行影响、验收条件和业务备注。子命令及其他语言需手动填写。Chat 点名已发布的脚本或选为任务资源时，平台会附上调用说明。
+
+### 监控服务
+
+在「监控服务 → 接入监控服务」选择类型。单项数值监控填写 JSON 地址、字段路径和可选的 Bearer 环境变量名，验证后发布。调用量监控填写以 `/api/v1` 结尾的地址和可选的 API Key，保存后选接口试读。Windows 使用当前用户的 DPAPI 保护 Key，平台负责鉴权。
+
+调用量监控支持健康检查、任务列表、小时报表、夜间报表和日报。报表时间留空查最近时段。卡片展示路由和调用方式，业务备注可说明时区、统计口径和异常判断。接口详见 [监控服务](docs/API.md#监控服务)。
+
+## 解决方案
+
+选择项目后可手动新增方案，或用「预览业务划分」让 Codex 只读分析源码。可指定业务范围，或参照同项目主方案的划分方法。平台核对源码路径、行号、注册值和标准数据匹配，确认后再创建方案。
+
+主方案对应业务分组，例如 `geometry`。子方案按项目实际分发字段划分，例如 `question`。在主方案中预览并补全缺失的子方案时，平台会重新检查来源和版本。方案可以生成独立任务，执行结果和提示词变更可回溯。
 
 ## 当前完成度
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
 | 本机工作台 | 可用 | Chat/CLI 风格首页、任务列表、执行器选择和上下文入口 |
-| CLI 探测 | 可用 | 已检测 Codex CLI、Claude Code，预留 DSH |
+| CLI 探测 | 可用 | Codex CLI、Claude Code、DSH |
 | 任务持久化 | 可用 | SQLite 保存草稿、状态、工作目录、权限、时间和失败重试版本 |
 | CLI 运行 | 可用 | 显式启动、并行运行、停止、重启中断恢复 |
 | 过程与结果 | 可用 | JSONL 事件、文件哈希和差异补丁，并支持逐文件通过、拒绝或恢复待审 |
 | 数据中心 | 可用 | 本地目录索引、层级分析、同步、浏览和标注 |
 | 能力中心 | 可用 | GitHub/目录分析、审核、分类、编辑和发布 |
-| 策略库 | 基础闭环可用 | 按项目保存流程与默认资源，并可重复生成独立任务草稿 |
+| 解决方案 | 可用 | 项目划分、子方案补全、任务生成和版本迭代 |
+| 监控与队列 | 可用 | 报表查询、数值触发、验收和转人工 |
 | 远程数据源 | 部分实现 | OSS、MinIO、Redis、MongoDB 当前主要保存配置 |
 | 桌面外壳 | 开发可用 | Tauri 2 原生窗口已完成编译和运行验证；生产版仍需固化 Python API sidecar |
 | 问题与决策记录 | 可用 | 自动整理问题、证据、动作、验证和结论，并支持采用、拒绝与基准版本 |
@@ -162,7 +179,7 @@ React 19 + TypeScript + Vite
               ▼
        FastAPI + Pydantic
         │             │
-        │             ├── Codex / Claude Code CLI
+        │             ├── Codex / Claude Code / DSH
         │             └── SQLite 执行记录 + JSONL 产物
         ▼
 本地 JSON / 可选 MongoDB
@@ -209,7 +226,8 @@ VisPraxis/
 - Node.js 20+
 - npm 10+
 - Python 3.11+
-- 可选：Codex CLI、Claude Code
+- 可选：Codex CLI、Claude Code、DeepSeek Harness（DSH）
+- DSH 优先使用 PATH 上的命令。也可运行 `npm run install:dsh -w @vispraxis/api` 安装项目内运行时。DSH 优先使用进程环境中的 `DEEPSEEK_API_KEY`，缺省时读取系统设置中官方 DeepSeek 接口的凭据。
 - 桌面调试另需 Rust stable、Cargo 和 Windows WebView2/MSVC 构建工具
 
 ### 安装与启动
@@ -217,7 +235,7 @@ VisPraxis/
 ```powershell
 npm install
 python -m pip install -r apps/api/requirements.txt
-npm run dev
+npm run desktop:dev
 ```
 
 开发入口：
@@ -227,10 +245,10 @@ npm run dev
 - OpenAPI：<http://127.0.0.1:4101/docs>
 - 健康检查：<http://127.0.0.1:4101/health>
 
-启动桌面开发窗口：
+仅启动 API 和浏览器界面时，使用以下命令：
 
 ```powershell
-npm run desktop:dev
+npm run dev
 ```
 
 桌面开发命令会启动现有 FastAPI 与 Vite 服务，再由 Tauri 打开本地窗口。当前 `bundle.active=false`，因为生产版本还需要把 Python API 固化为 sidecar 并管理其启动、健康检查和退出。
@@ -239,10 +257,14 @@ npm run desktop:dev
 
 ```powershell
 npm run build
-python -m pytest tests -q --basetemp data/.pytest_runtime
+npm run typecheck
+python -m pip install pytest httpx
+Push-Location apps/api
+python -m pytest tests -q
+Pop-Location
 ```
 
-Python 测试命令从 `apps/api` 目录运行。
+以上命令从仓库根目录运行。
 
 ## 本地配置
 
@@ -265,7 +287,9 @@ Python 测试命令从 `apps/api` 目录运行。
 - `/api/data-sources`：数据源、索引、层级和资产查询。
 - `/api/storage`：标准数据目录、层级与同步。
 - `/api/capabilities`：能力分析、导入、审核、编辑和删除状态。
-- `/api/strategies`：项目策略保存、查询、删除与任务草稿生成。
+- `/api/projects`、`/api/strategies`：项目和解决方案管理、业务划分与任务生成。
+- `/api/chat/{executor_id}`：原生 CLI 多轮对话。
+- `/api/monitors`：监控配置、试读与报表查询。
 - `/api/filesystem`：本地目录浏览。
 
 接口索引见 [docs/API.md](docs/API.md)，准确请求模型以 FastAPI OpenAPI 页面为准。

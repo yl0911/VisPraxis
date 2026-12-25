@@ -7,12 +7,17 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
+
+from .strategy_partition import PartitionOrigin, evidence_checker, scan_python_registrations, strategy_key
+from .monitor_service import MonitorTrigger, get_monitor, read_monitor
+from .capability_service import deepseek_cli_key
 
 
 def _now() -> str:
@@ -31,21 +36,46 @@ class ExecutorDefinition:
 EXECUTORS = (
     ExecutorDefinition("codex", "Codex CLI", "codex", "适合代码分析、修改、测试与项目任务"),
     ExecutorDefinition("claude", "Claude Code", "claude", "适合长上下文分析与交互式编码任务"),
-    ExecutorDefinition("dsh", "DSH", "dsh", "通用本地 CLI Agent 执行器"),
+    ExecutorDefinition("dsh", "DSH", "dsh", "DeepSeek Harness · headless 会话"),
 )
 EXECUTOR_BY_ID = {item.id: item for item in EXECUTORS}
+DSH_RUNTIME = Path(__file__).parents[1] / "data" / "dsh-runtime" / "node_modules"
 MAX_DIFF_PATCH_CHARS = 200_000
 MAX_DIFF_PATCH_FILES = 100
+
+
+def _executor_command(definition: ExecutorDefinition) -> list[str]:
+    executable = shutil.which(definition.command)
+    if executable:
+        return [executable]
+    if definition.id == "dsh":
+        node = DSH_RUNTIME / "node" / "bin" / ("node.exe" if os.name == "nt" else "node")
+        launcher = DSH_RUNTIME / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
+        if node.is_file() and launcher.is_file():
+            return [str(node), str(launcher)]
+    return []
 
 
 def detect_executors() -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     for definition in EXECUTORS:
-        executable = shutil.which(definition.command)
+        command = _executor_command(definition)
+        executable = command[-1] if command else None
         item = asdict(definition)
         item.update({"available": executable is not None, "executable": executable})
         result.append(item)
     return result
+
+
+def _executor_env(executor_id: str) -> dict[str, str] | None:
+    if executor_id != "dsh":
+        return None
+    env = os.environ.copy()
+    if not env.get("DEEPSEEK_API_KEY") and (key := deepseek_cli_key()):
+        env["DEEPSEEK_API_KEY"] = key
+    if not shutil.which("dsh"):
+        env.setdefault("DSH_HOME", str(DSH_RUNTIME.parents[1] / "dsh-home"))
+    return env
 
 
 class ExecutionStore:
@@ -299,17 +329,176 @@ class ExecutionStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def create_strategy(self, project_id: str, name: str, prompt: str, summary: str = "", executor_id: str = "codex", permission_mode: str = "read_only", context: dict[str, object] | None = None, source_execution_id: str | None = None, parent_strategy_id: str | None = None, strategy_kind: str = "main", method_summary: str = "", outputs: list[str] | None = None) -> dict[str, object]:
-        self.get_project(project_id)
-        name, prompt, summary = name.strip(), prompt.strip(), summary.strip()
+    @staticmethod
+    def _validate_strategy_sources(workspace: Path, sources: object) -> dict:
+        if not isinstance(sources, dict):
+            raise ValueError("方案来源格式无效")
+        entries = sources.get("source_files", [])
+        if not isinstance(entries, list) or len(entries) > 30 or any(not isinstance(entry, str) for entry in entries):
+            raise ValueError("最多可填写 30 个项目来源文件")
+        root = workspace.resolve()
+        files = []
+        for entry in entries:
+            relative = Path(entry.strip())
+            if relative.anchor or ".." in relative.parts:
+                raise ValueError("来源文件必须使用项目内的相对路径")
+            path = (root / relative).resolve()
+            if not path.is_relative_to(root) or not path.is_file():
+                raise ValueError(f"项目内不存在该来源文件：{entry}")
+            name = relative.as_posix()
+            if name not in files:
+                files.append(name)
+        return {**sources, "source_files": files}
+
+    def update_strategy_sources(self, strategy_id: str, expected_version: str, sources: dict) -> dict:
+        strategy = self.get_strategy(strategy_id)
+        project = self.get_project(str(strategy["project_id"]))
+        saved = self._validate_strategy_sources(Path(str(project["path"])), sources)
+        with self._connect() as connection:
+            updated = connection.execute(
+                """UPDATE strategies SET context_json = json_set(context_json, '$.business_sources', json(?)), updated_at = ?
+                WHERE id = ? AND updated_at = ?""",
+                (json.dumps(saved, ensure_ascii=False), _now(), strategy_id, expected_version),
+            )
+            if not updated.rowcount:
+                raise ValueError("方案已更新，请重新打开后再保存")
+        return self.get_strategy(strategy_id)
+
+    def update_strategy(self, strategy_id: str, expected_version: str, name: str, prompt: str, summary: str,
+                        executor_id: str, permission_mode: str, method_summary: str, outputs: list[str],
+                        sources: dict) -> dict:
+        strategy = self.get_strategy(strategy_id)
+        name, prompt = self._validate_strategy_fields(name, prompt, executor_id, permission_mode)
+        context = dict(strategy["context"])
+        project = self.get_project(str(strategy["project_id"]))
+        context["business_sources"] = self._validate_strategy_sources(Path(str(project["path"])), sources)
+        if name != strategy["name"] and not context.get("partition_origin"):
+            context["solution_key"] = strategy_key(strategy)
+        if prompt != strategy["prompt"]:
+            context["reusable_prompt"] = prompt
+        raw_context = json.dumps(context, ensure_ascii=False)
+        if len(raw_context) > 50_000:
+            raise ValueError("方案资源上下文过大")
+        with self._connect() as connection:
+            updated = connection.execute(
+                """UPDATE strategies SET name = ?, prompt = ?, summary = ?, executor_id = ?, permission_mode = ?,
+                method_summary = ?, outputs_json = ?, context_json = ?, updated_at = ? WHERE id = ? AND updated_at = ?""",
+                (name, prompt, summary.strip(), executor_id, permission_mode, method_summary.strip(),
+                 json.dumps(outputs, ensure_ascii=False), raw_context, _now(), strategy_id, expected_version),
+            )
+            if not updated.rowcount:
+                raise ValueError("方案已更新，请重新打开后再保存")
+        return self.get_strategy(strategy_id)
+
+    @staticmethod
+    def _validate_strategy_fields(name: str, prompt: str, executor_id: str, permission_mode: str) -> tuple[str, str]:
+        name, prompt = name.strip(), prompt.strip()
         if not name:
-            raise ValueError("策略名称不能为空")
+            raise ValueError("方案名称不能为空")
         if not prompt:
-            raise ValueError("策略流程不能为空")
+            raise ValueError("执行说明不能为空")
         if executor_id not in EXECUTOR_BY_ID:
             raise ValueError("未知执行器")
         if permission_mode not in {"read_only", "workspace_write"}:
             raise ValueError("未知权限模式")
+        return name, prompt
+
+    @staticmethod
+    def _insert_strategy(connection: sqlite3.Connection, project_id: str, name: str, prompt: str, summary: str,
+                         executor_id: str, permission_mode: str, context_json: str, source_execution_id: str | None,
+                         parent_strategy_id: str | None, kind: str, method_summary: str, outputs: list[str]) -> str:
+        strategy_id, now = uuid4().hex, _now()
+        connection.execute(
+            """INSERT INTO strategies (id,project_id,name,summary,prompt,executor_id,permission_mode,context_json,
+            source_execution_id,created_at,updated_at,parent_strategy_id,strategy_kind,method_summary,outputs_json)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (strategy_id, project_id, name, summary, prompt, executor_id, permission_mode, context_json,
+             source_execution_id, now, now, parent_strategy_id, kind, method_summary, json.dumps(outputs, ensure_ascii=False)),
+        )
+        return strategy_id
+
+    def _scan_strategy_children(self, strategy: dict) -> tuple[str, dict, dict]:
+        if strategy["strategy_kind"] != "main":
+            raise ValueError("请从主方案补全子方案")
+        project = self.get_project(str(strategy["project_id"]))
+        workspace = Path(str(project["path"]))
+        sources = self._validate_strategy_sources(workspace, strategy["context"].get("business_sources") or {})
+        grouping_key = str(sources.get("grouping_key") or "")
+        if not str(sources.get("grouping_rule") or "").strip():
+            raise ValueError("请先在主方案中保存划分规则")
+        python_files = [file for file in sources["source_files"] if Path(file).suffix.lower() == ".py"]
+        revision, candidates = scan_python_registrations(workspace, python_files, grouping_key)
+        return revision, candidates, {**sources, "source_files": python_files}
+
+    def preview_missing_children(self, strategy_id: str) -> dict:
+        strategy = self.get_strategy(strategy_id)
+        revision, candidates, sources = self._scan_strategy_children(strategy)
+        existing = {
+            strategy_key(child): child["name"] for child in self.list_strategies(str(strategy["project_id"]))
+            if child.get("parent_strategy_id") == strategy_id and child["strategy_kind"] == "child"
+        }
+        return {
+            "version": strategy["updated_at"], "revision": revision, "grouping_key": sources["grouping_key"],
+            "source_files": sources["source_files"],
+            "missing": [{"key": key, "evidence": evidence[:5]} for key, evidence in candidates.items() if key not in existing],
+            "registered_count": len(candidates.keys() & existing.keys()),
+            "unlocated": [{"key": key, "name": name} for key, name in existing.items() if key not in candidates],
+        }
+
+    def fill_missing_children(self, strategy_id: str, expected_version: str, revision: str, keys: list[str]) -> dict:
+        strategy = self.get_strategy(strategy_id)
+        if strategy["updated_at"] != expected_version:
+            raise ValueError("主方案配置已更新，请重新扫描")
+        current_revision, candidates, _ = self._scan_strategy_children(strategy)
+        if revision != current_revision or any(key not in candidates for key in keys):
+            raise ValueError("来源文件或登记键已变化，请重新扫描")
+        project_id = str(strategy["project_id"])
+        group_key = strategy_key(strategy)
+        created, skipped = [], []
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute("SELECT updated_at FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
+            if not current or current["updated_at"] != expected_version:
+                raise ValueError("主方案配置已更新，请重新扫描")
+            rows = connection.execute(
+                "SELECT * FROM strategies WHERE project_id = ? AND parent_strategy_id = ? AND strategy_kind = 'child'",
+                (project_id, strategy_id),
+            )
+            existing = {strategy_key(self._strategy_record(row)) for row in rows}
+            for key in dict.fromkeys(keys):
+                if key in existing:
+                    skipped.append(key)
+                    continue
+                evidence = candidates[key]
+                origin = PartitionOrigin(
+                    group_key=group_key, child_key=key, scope="按主方案已保存的来源文件扫描", evidence=evidence[:5],
+                )
+                context = {
+                    "business_sources": {"source_files": list(dict.fromkeys(item["path"] for item in evidence))},
+                    "partition_origin": origin.model_dump(),
+                }
+                child_id = self._insert_strategy(
+                    connection, project_id, key, "使用主方案的执行说明。本轮按当前子方案的原始登记键和证据定位。",
+                    "", str(strategy["executor_id"]), str(strategy["permission_mode"]),
+                    json.dumps(context, ensure_ascii=False), None, strategy_id, "child", "", [],
+                )
+                created.append(child_id)
+        return {"items": [self.get_strategy(child_id) for child_id in created], "skipped": skipped}
+
+    def strategy_source_candidates(self, workspace: Path, category: str, name: str) -> list[str]:
+        names = {value.casefold() for value in (category, name) if len(value) >= 3}
+        candidates = []
+        for relative in self._git_output(str(workspace), ["ls-files", "--"]).splitlines():
+            path = Path(relative)
+            if path.suffix.casefold() not in {".md", ".rst", ".py", ".js", ".ts", ".go", ".rs", ".yaml", ".yml", ".toml", ".json"}:
+                continue
+            if any(value in path.stem.casefold() for value in names):
+                candidates.append(relative)
+        return candidates[:15]
+
+    def create_strategy(self, project_id: str, name: str, prompt: str, summary: str = "", executor_id: str = "codex", permission_mode: str = "read_only", context: dict[str, object] | None = None, source_execution_id: str | None = None, parent_strategy_id: str | None = None, strategy_kind: str = "main", method_summary: str = "", outputs: list[str] | None = None) -> dict[str, object]:
+        project = self.get_project(project_id)
+        name, prompt = self._validate_strategy_fields(name, prompt, executor_id, permission_mode)
         if strategy_kind not in {"main", "child", "special"}:
             raise ValueError("未知策略类型")
         if strategy_kind != "main" and not parent_strategy_id:
@@ -320,27 +509,62 @@ class ExecutionStore:
                 raise ValueError("父策略不属于当前项目")
             if parent.get("strategy_kind") != "main":
                 raise ValueError("子策略或特殊策略只能挂在主策略下")
-        context_json = json.dumps(context or {}, ensure_ascii=False)
+        saved_context = dict(context or {})
+        if "business_sources" in saved_context:
+            saved_context["business_sources"] = self._validate_strategy_sources(
+                Path(str(project["path"])), saved_context["business_sources"],
+            )
+        origin = None
+        if "partition_origin" in saved_context:
+            origin = PartitionOrigin.model_validate(saved_context["partition_origin"])
+            if strategy_kind != ("child" if origin.child_key else "main") or (not origin.child_key and parent_strategy_id):
+                raise ValueError("方案类型和所属主方案必须与划分候选一致")
+            check = evidence_checker(Path(str(project["path"])))
+            if not all(check(item)["located"] for item in origin.evidence):
+                raise ValueError("来源文件的证据已变化，请重新预览业务划分")
+            saved_context["partition_origin"] = origin.model_dump()
+        context_json = json.dumps(saved_context, ensure_ascii=False)
         if len(context_json) > 50_000:
             raise ValueError("策略资源上下文过大")
         if source_execution_id:
             source = self.get(source_execution_id)
             if source.get("project_id") != project_id:
                 raise ValueError("来源任务不属于当前项目")
-        strategy_id, now = uuid4().hex, _now()
         with self._connect() as connection:
-            if source_execution_id:
+            if source_execution_id or origin:
                 connection.execute("BEGIN IMMEDIATE")
+            if source_execution_id:
                 existing = connection.execute(
                     "SELECT * FROM strategies WHERE project_id = ? AND source_execution_id = ?",
                     (project_id, source_execution_id),
                 ).fetchone()
                 if existing:
                     return self._strategy_record(existing)
-            connection.execute(
-                """INSERT INTO strategies (id,project_id,name,summary,prompt,executor_id,permission_mode,context_json,source_execution_id,created_at,updated_at,parent_strategy_id,strategy_kind,method_summary,outputs_json)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (strategy_id, project_id, name, summary, prompt, executor_id, permission_mode, context_json, source_execution_id, now, now, parent_strategy_id, strategy_kind, method_summary.strip(), json.dumps(outputs or [], ensure_ascii=False)),
+            if origin:
+                if origin.child_key:
+                    parent_key = connection.execute(
+                        """SELECT COALESCE(json_extract(context_json, '$.partition_origin.group_key'), json_extract(context_json, '$.solution_key'), name)
+                        FROM strategies WHERE id = ? AND project_id = ? AND strategy_kind = 'main'""",
+                        (parent_strategy_id, project_id),
+                    ).fetchone()
+                    if not parent_key or parent_key[0] != origin.group_key:
+                        raise ValueError("所属主方案与候选大类不一致，请重新打开划分预览")
+                    existing = connection.execute(
+                        """SELECT id FROM strategies WHERE project_id = ? AND strategy_kind = 'child' AND parent_strategy_id = ?
+                        AND COALESCE(json_extract(context_json, '$.partition_origin.child_key'), json_extract(context_json, '$.solution_key'), name) = ?""",
+                        (project_id, parent_strategy_id, origin.child_key),
+                    ).fetchone()
+                else:
+                    existing = connection.execute(
+                        """SELECT id FROM strategies WHERE project_id = ? AND strategy_kind = 'main'
+                        AND COALESCE(json_extract(context_json, '$.partition_origin.group_key'), json_extract(context_json, '$.solution_key'), name) = ?""",
+                        (project_id, origin.group_key),
+                    ).fetchone()
+                if existing:
+                    raise ValueError("该候选已保存为方案，请返回预览")
+            strategy_id = self._insert_strategy(
+                connection, project_id, name, prompt, summary.strip(), executor_id, permission_mode,
+                context_json, source_execution_id, parent_strategy_id, strategy_kind, method_summary.strip(), outputs or [],
             )
         return self.get_strategy(strategy_id)
 
@@ -366,14 +590,25 @@ class ExecutionStore:
         }
         if resources_by_id:
             context["resources"] = list(resources_by_id.values())
-        learnings = strategy.get("learnings") if isinstance(strategy.get("learnings"), list) else []
-        context["strategy"] = {
-            "id": strategy["id"], "name": strategy["name"], "kind": strategy["strategy_kind"],
-            "parent_id": strategy.get("parent_strategy_id"), "main_id": main["id"], "main_name": main["name"],
-            "path": [main["name"]] if main["id"] == strategy["id"] else [main["name"], strategy["name"]],
-            "learning_count": len(learnings),
-        }
+        context["strategy"] = self.strategy_reference(strategy, parent)
         context["trigger"] = {"source": "manual_strategy", "label": "人工从策略发起"}
+        previous = next((
+            item for item in self.list(project_id=str(strategy["project_id"]))
+            if isinstance(item.get("context"), dict)
+            and isinstance(item["context"].get("strategy"), dict)
+            and item["context"]["strategy"].get("id") == strategy_id
+        ), None)
+        return self.create(
+            context["strategy"]["prompt"], str(strategy["executor_id"]), permission_mode=str(strategy["permission_mode"]),
+            context=context,
+            project_id=str(strategy["project_id"]),
+            parent_execution_id=str(previous["id"]) if previous else None,
+        )
+
+    @staticmethod
+    def strategy_reference(strategy: dict, parent: dict | None) -> dict:
+        main = parent or strategy
+        learnings = strategy.get("learnings") if isinstance(strategy.get("learnings"), list) else []
         prompt = str(strategy["prompt"])
         if parent:
             prompt = (
@@ -386,18 +621,12 @@ class ExecutionStore:
                 for item in learnings[-5:] if isinstance(item, dict)
             )
             prompt = f"{prompt}\n\n【该策略已验证的历史记忆】\n{memory}\n\n请结合历史记忆继续优化，不要无依据重复已经失败的动作。"
-        previous = next((
-            item for item in self.list(project_id=str(strategy["project_id"]))
-            if isinstance(item.get("context"), dict)
-            and isinstance(item["context"].get("strategy"), dict)
-            and item["context"]["strategy"].get("id") == strategy_id
-        ), None)
-        return self.create(
-            prompt, str(strategy["executor_id"]), permission_mode=str(strategy["permission_mode"]),
-            context=context,
-            project_id=str(strategy["project_id"]),
-            parent_execution_id=str(previous["id"]) if previous else None,
-        )
+        return {
+            "id": strategy["id"], "name": strategy["name"], "kind": strategy["strategy_kind"],
+            "parent_id": strategy.get("parent_strategy_id"), "main_id": main["id"], "main_name": main["name"],
+            "path": [main["name"]] if main["id"] == strategy["id"] else [main["name"], strategy["name"]],
+            "learning_count": len(learnings), "version": strategy["updated_at"], "prompt": prompt,
+        }
 
     def learn_strategy_from_execution(self, strategy_id: str, execution_id: str) -> dict[str, object]:
         strategy = self.get_strategy(strategy_id)
@@ -439,6 +668,8 @@ class ExecutionStore:
         if permission_mode not in {"read_only", "workspace_write"}:
             raise ValueError("未知权限模式")
         project = self.get_project(project_id) if project_id else None
+        if parent_execution_id and self.get(parent_execution_id)["project_id"] != project_id:
+            raise ValueError("父任务不属于当前项目")
         root = Path(str(project["path"])).resolve() if project else (Path(workspace).expanduser().resolve() if workspace else Path(__file__).parents[3].resolve())
         if not root.is_dir():
             raise ValueError("工作目录不存在")
@@ -468,6 +699,9 @@ class ExecutionStore:
         draft_context = dict(context) if isinstance(context, dict) else {}
         draft_context.pop("dispatch_snapshot", None)
         draft_context.pop("metric_result", None)
+        draft_context.pop("monitor_check", None)
+        draft_context.pop("strategy_candidate", None)
+        draft_context.pop("candidate_result", None)
         return self.create(
             str(source["prompt"]), str(source["executor_id"]), str(source["workspace"]),
             str(source.get("permission_mode") or "read_only"),
@@ -554,7 +788,8 @@ class ExecutionStore:
         record = self.get(execution_id)
         workspace = Path(str(record["workspace"]))
         definition = EXECUTOR_BY_ID.get(str(record["executor_id"]))
-        executable = shutil.which(definition.command) if definition else None
+        command = _executor_command(definition) if definition else []
+        executable = command[-1] if command else None
         context = record.get("context")
         resources = context.get("resources", []) if isinstance(context, dict) else []
         missing_resources: list[dict[str, str]] = []
@@ -678,6 +913,22 @@ class ExecutionStore:
                 rows = connection.execute("SELECT * FROM executions ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [self._record(row) for row in rows]
 
+    def list_strategy_runs(self, strategy_id: str, limit: int, offset: int = 0) -> list[dict[str, object]]:
+        strategy = self.get_strategy(strategy_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """WITH runs AS (
+                    SELECT * FROM executions WHERE project_id = ? AND status != 'draft' AND json_valid(context_json)
+                )
+                SELECT * FROM runs
+                WHERE json_extract(context_json, '$.strategy.id') = ?
+                    OR (? AND COALESCE(json_extract(context_json, '$.strategy.main_id'),
+                        json_extract(context_json, '$.strategy.parent_id')) = ?)
+                ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""",
+                (strategy["project_id"], strategy_id, strategy["strategy_kind"] == "main", strategy_id, limit, offset),
+            ).fetchall()
+        return [self._record(row) for row in rows]
+
     def families(self, project_id: str, limit: int = 50) -> list[dict[str, object]]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -751,8 +1002,8 @@ class ExecutionStore:
 
     def _command(self, record: dict[str, object]) -> list[str]:
         definition = EXECUTOR_BY_ID[str(record["executor_id"])]
-        executable = shutil.which(definition.command)
-        if not executable:
+        launcher = _executor_command(definition)
+        if not launcher:
             raise ValueError(f"{definition.name} 当前不可用")
         prompt, workspace = str(record["prompt"]), str(record["workspace"])
         context = record.get("context")
@@ -775,56 +1026,256 @@ class ExecutionStore:
             )
         permission_mode = str(record.get("permission_mode") or "read_only")
         if definition.id == "codex":
-            command = [executable, "exec", "--json", "--color", "never"]
+            command = [*launcher, "exec", "--json", "--color", "never"]
             if permission_mode == "workspace_write":
                 command.append("--approve-for-me")
             else:
                 command.extend(["--sandbox", "read-only"])
             return [*command, "-C", workspace, prompt]
         if definition.id == "claude":
-            return [executable, "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan" if permission_mode == "read_only" else "default", prompt]
+            command = [*launcher, "--print", "--output-format", "stream-json", "--verbose",
+                       "--permission-mode", "plan" if permission_mode == "read_only" else "acceptEdits"]
+            if permission_mode == "read_only":
+                command.extend(["--tools", "Read,Glob,Grep", "--strict-mcp-config"])
+            return [*command, prompt]
+        if definition.id == "dsh":
+            return [*launcher, "--profile", "headless", "--json", "--permission-mode", permission_mode.replace("_", "-"),
+                    "--approval-policy", "never", prompt]
         raise ValueError(f"{definition.name} 尚未配置启动协议")
 
-    def converse(self, executor_id: str, project_id: str, instructions: str, context: dict, execution_id: str | None = None) -> tuple[str, bool]:
-        if executor_id not in {"codex", "claude"}:
+    def codex_models(self) -> list[dict]:
+        executable = shutil.which(EXECUTOR_BY_ID["codex"].command)
+        if not executable:
+            raise ValueError("未找到 Codex CLI")
+        with subprocess.Popen(
+            [executable, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+        ) as process:
+            timeout = threading.Timer(8, lambda: process.kill() if process.poll() is None else None)
+            timeout.start()
+            try:
+                assert process.stdin is not None and process.stdout is not None
+                messages = [
+                    {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "vispraxis", "version": "0.1.0"}}},
+                    {"method": "initialized"},
+                    {"id": 2, "method": "model/list", "params": {}},
+                ]
+                process.stdin.write("".join(json.dumps(message) + "\n" for message in messages))
+                process.stdin.flush()
+                for line in process.stdout:
+                    try:
+                        reply = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if reply.get("id") == 2:
+                        if reply.get("error"):
+                            raise ValueError("当前 Codex CLI 未提供模型列表")
+                        return [
+                            {
+                                "id": model["model"],
+                                "label": model.get("displayName") or model["model"],
+                                "default": bool(model.get("isDefault")),
+                                "efforts": [effort["reasoningEffort"] for effort in model.get("supportedReasoningEfforts", [])],
+                                "default_effort": model.get("defaultReasoningEffort"),
+                            }
+                            for model in reply["result"]["data"] if not model.get("hidden")
+                        ]
+                raise ValueError("未能读取 Codex 模型列表")
+            finally:
+                timeout.cancel()
+                if process.poll() is None:
+                    process.kill()
+
+    @staticmethod
+    def _chat_progress(event: dict, emit: Callable[[dict], None]) -> None:
+        kind = event.get("type")
+        if kind == "stream_event":
+            inner = event.get("event") or {}
+            delta = inner.get("delta") or {}
+            if inner.get("type") == "content_block_delta" and delta.get("type") == "text_delta" and delta.get("text"):
+                emit({"kind": "delta", "text": delta["text"]})
+        elif kind in ("assistant", "user"):
+            for block in (event.get("message") or {}).get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
+                    arguments = block.get("input") or {}
+                    target = arguments.get("command") or arguments.get("file_path") or arguments.get("pattern") or ""
+                    emit({"kind": "tool", "text": str(block.get("name") or "工具调用"), "output": str(target)[:600]})
+                elif block.get("type") == "tool_result":
+                    emit({"kind": "tool", "text": "工具失败" if block.get("is_error") else "工具返回",
+                          "output": str(block.get("content") or "")[-1200:]})
+        elif kind == "tool_call":
+            emit({"kind": "tool", "text": str(event.get("tool") or "工具调用"),
+                  "output": json.dumps(event.get("input"), ensure_ascii=False)[:600]})
+        elif kind == "tool_result":
+            emit({"kind": "tool", "text": "工具失败" if event.get("status") == "error" else "工具返回",
+                  "output": str(event.get("result") or "")[-1200:]})
+        elif kind == "text":
+            text = str(event.get("text") or "")
+            if text and not text.startswith(("{", "```json")):
+                emit({"kind": "message", "text": text[:900], "truncated": len(text) > 900})
+        elif kind == "result" and event.get("permission_denials"):
+            emit({"kind": "tool", "text": f"权限拒绝 · {len(event['permission_denials'])} 项"})
+
+    def _stream_cli_chat(
+        self, command: list[str], workspace: str, prompt: str, session_file: Path | None,
+        emit: Callable[[dict], None], cancelled: threading.Event, executor_id: str,
+    ) -> subprocess.CompletedProcess[str]:
+        name = EXECUTOR_BY_ID[executor_id].name
+        trace = session_file.parent / f"{executor_id}-turn-{uuid4().hex}.jsonl" if session_file else None
+        if trace:
+            emit({"kind": "started", "text": f"{name} 已启动", "trace": trace.name})
+        with tempfile.TemporaryFile(mode="w+b") as stdin:
+            stdin.write(prompt.encode("utf-8"))
+            stdin.seek(0)
+            with subprocess.Popen(
+                command, cwd=workspace, stdin=stdin, stdout=subprocess.PIPE, env=_executor_env(executor_id),
+                stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+            ) as process:
+                timed_out = threading.Event()
+
+                def watch() -> None:
+                    if not cancelled.wait(300):
+                        timed_out.set()
+                    if process.poll() is None:
+                        process.kill()
+
+                watchdog = threading.Thread(target=watch, daemon=True)
+                watchdog.start()
+                lines = []
+                try:
+                    if process.stdout is not None:
+                        for line in process.stdout:
+                            lines.append(line)
+                            if trace:
+                                with trace.open("a", encoding="utf-8") as stream:
+                                    stream.write(line)
+                            try:
+                                event = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(event, dict):
+                                continue
+                            if executor_id != "codex":
+                                self._chat_progress(event, emit)
+                                continue
+                            item = event.get("item")
+                            if isinstance(item, dict) and item.get("type") == "command_execution":
+                                status = "command_finished" if event.get("type") == "item.completed" else "command_started"
+                                if event.get("type") in {"item.started", "item.completed"}:
+                                    emit({"kind": status, "text": str(item.get("command") or "")[:600],
+                                          "output": str(item.get("aggregated_output") or "")[-1200:],
+                                          "exit_code": item.get("exit_code")})
+                            elif isinstance(item, dict) and item.get("type") == "file_change" and event.get("type") == "item.completed":
+                                changes = item.get("changes") or []
+                                emit({"kind": "file_change", "text": "文件改动",
+                                      "output": "\n".join(f"{change.get('kind', '')} {change.get('path', '')}" for change in changes if isinstance(change, dict))[-1200:]})
+                            elif isinstance(item, dict) and item.get("type") == "agent_message" and event.get("type") == "item.completed":
+                                message = self._event_text(event).strip()
+                                if message and not message.startswith(("{", "```json")):
+                                    emit({"kind": "message", "text": message[:900], "truncated": len(message) > 900})
+                    code = process.wait()
+                    if cancelled.is_set():
+                        raise ValueError(f"本轮 {name} 执行已停止")
+                    if timed_out.is_set():
+                        raise ValueError(f"本轮 {name} 执行超过时间限制")
+                    return subprocess.CompletedProcess(command, code, "".join(lines), "")
+                finally:
+                    cancelled.set()
+
+    def converse(self, executor_id: str, project_id: str, instructions: str, context: dict, execution_id: str | None = None,
+                 emit: Callable[[dict], None] | None = None, cancelled: threading.Event | None = None,
+                 *, native: bool = False, permission_mode: str = "read_only", model: str | None = None,
+                 reasoning_effort: str | None = None,
+                 initial_reference: Callable[[], str] | None = None,
+                 solution_revision: str | None = None,
+                 solution_update: str = "",
+                 chat_branch_id: str | None = None,
+                 ) -> tuple[str, bool]:
+        if executor_id not in EXECUTOR_BY_ID:
             raise ValueError("该执行器尚未接入会话协议")
+        if permission_mode not in {"read_only", "workspace_write"}:
+            raise ValueError("未知 CLI 权限模式")
+        if chat_branch_id is not None and (len(chat_branch_id) != 32 or any(char not in "0123456789abcdef" for char in chat_branch_id)):
+            raise ValueError("无效的 Chat 会话标识")
         project = self.get_project(project_id)
         workspace = str(project["path"])
         if not Path(workspace).is_dir():
             raise ValueError("项目目录不可访问")
         command = self._command({
             "executor_id": executor_id, "workspace": workspace,
-            "permission_mode": "read_only", "prompt": instructions, "context": context,
+            "permission_mode": permission_mode, "prompt": instructions, "context": context,
         })
         session_file = None
         if execution_id:
             execution = self.get(execution_id)
             if execution.get("project_id") != project_id:
                 raise ValueError("此会话不属于当前项目")
-            session_file = Path(str(execution["log_path"])).parent / f"chat-{executor_id}.json"
+            session_name = f"chat-native-{executor_id}.json" if native else f"chat-{executor_id}.json"
+            if chat_branch_id:
+                session_name = session_name.removesuffix(".json") + f"-{chat_branch_id}.json"
+            session_file = Path(str(execution["log_path"])).parent / session_name
         session_id = None
+        saved = {}
         if session_file and session_file.is_file():
             saved = json.loads(session_file.read_text(encoding="utf-8"))
             if saved.get("workspace") == workspace:
                 session_id = saved.get("session_id")
         if session_id:
             if executor_id == "codex":
+                sandbox = "workspace-write" if permission_mode == "workspace_write" else "read-only"
                 command = [
                     command[0], "exec", "resume", "--json",
-                    "-c", 'sandbox_mode="read-only"', session_id, command[-1],
+                    "-c", f'sandbox_mode="{sandbox}"', session_id, command[-1],
                 ]
             else:
-                command[-1:-1] = ["--resume", session_id]
+                command[-1:-1] = ["--resume" if executor_id == "claude" else "--session-id", session_id]
 
+        # Keep the prompt off the OS command line. Windows limits its length.
+        prompt = command.pop()
+        if not session_id and initial_reference:
+            reference = initial_reference()
+            if reference:
+                prompt += reference
+        elif session_id and solution_revision and saved.get("solution_revision") != solution_revision:
+            prompt += solution_update
+        if executor_id == "codex":
+            if model:
+                command[2:2] = ["--model", model]
+            if reasoning_effort:
+                command[2:2] = ["-c", f'model_reasoning_effort={json.dumps(reasoning_effort)}']
+        if executor_id == "codex":
+            command.append("-")
+        elif executor_id == "claude":
+            if model:
+                command.extend(["--model", model])
+            if reasoning_effort:
+                if reasoning_effort not in {"low", "medium", "high", "xhigh", "max"}:
+                    raise ValueError("Claude Code 不支持该推理强度")
+                command.extend(["--effort", reasoning_effort])
+            if emit is not None and native:
+                command.append("--include-partial-messages")
+        else:
+            if model or reasoning_effort:
+                raise ValueError("DSH 使用本地配置的模型和推理强度")
+            command.append("-")
         try:
-            result = subprocess.run(
-                command, cwd=workspace, stdin=subprocess.DEVNULL, capture_output=True,
-                encoding="utf-8", errors="replace", timeout=120, check=False,
-            )
+            if emit is not None:
+                result = self._stream_cli_chat(command, workspace, prompt, session_file, emit, cancelled or threading.Event(), executor_id)
+            else:
+                result = subprocess.run(
+                    command, cwd=workspace, input=prompt, capture_output=True, env=_executor_env(executor_id),
+                    encoding="utf-8", errors="replace", timeout=120, check=False,
+                )
         except subprocess.TimeoutExpired as error:
             raise ValueError("CLI 对话超时，请缩小本轮问题范围后重试") from error
         except OSError as error:
-            raise ValueError("无法启动所选 CLI") from error
+            definition = EXECUTOR_BY_ID[executor_id]
+            winerror = getattr(error, "winerror", None)
+            reason = error.strerror or type(error).__name__
+            code = f"，系统错误 {winerror}" if winerror is not None else ""
+            raise ValueError(f"无法启动 {definition.name}{code}：{reason}") from error
         if result.returncode:
             detail = result.stderr.strip()
             if not detail:
@@ -833,11 +1284,14 @@ class ExecutionStore:
                         event = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if isinstance(event, dict) and event.get("type") == "error":
-                        detail = str(event.get("message") or "")
+                    if isinstance(event, dict) and (event.get("type") == "error" or event.get("is_error")):
+                        detail = str(event.get("message") or event.get("result") or event.get("errors") or "")
                         break
+                if not detail:
+                    detail = next((line for line in reversed(result.stdout.splitlines()) if not line.startswith("{")), "")
             raise ValueError(f"CLI 对话失败（退出码 {result.returncode}）{f'：{detail[-500:]}' if detail else ''}")
         messages = []
+        terminal = None
         returned_session_id = session_id
         for line in result.stdout.splitlines():
             try:
@@ -850,14 +1304,29 @@ class ExecutionStore:
                 returned_session_id = event.get("thread_id") or returned_session_id
             elif executor_id == "claude":
                 returned_session_id = event.get("session_id") or returned_session_id
+                if event.get("type") == "result":
+                    if event.get("is_error") or event.get("subtype") not in (None, "success"):
+                        raise ValueError(str(event.get("result") or event.get("errors") or "Claude Code 执行失败")[:500])
+                    terminal = event
+            elif executor_id == "dsh" and event.get("type") in ("session", "final"):
+                returned_session_id = event.get("sessionId") or returned_session_id
+                if event["type"] == "final":
+                    terminal = event
+                    if (event.get("reason") or {}).get("kind") != "completed":
+                        raise ValueError("DSH 本轮未正常完成")
             message = self._event_text(event)
             if message.strip():
                 messages.append(message)
-        if not messages:
+        if executor_id in ("claude", "dsh") and not terminal:
+            raise ValueError(f"{EXECUTOR_BY_ID[executor_id].name} 未返回完成事件，请检查 CLI 配置")
+        if terminal:
+            messages = [self._event_text(terminal)]
+        if not messages or not messages[-1].strip():
             raise ValueError("CLI 未返回可读的对话内容")
         if session_file and isinstance(returned_session_id, str) and returned_session_id:
             temporary = session_file.with_name(f"{session_file.name}.{uuid4().hex}.tmp")
-            temporary.write_text(json.dumps({"workspace": workspace, "session_id": returned_session_id}), encoding="utf-8")
+            temporary.write_text(json.dumps({"workspace": workspace, "session_id": returned_session_id,
+                                             "solution_revision": solution_revision}), encoding="utf-8")
             temporary.replace(session_file)
         return messages[-1], bool(session_id)
 
@@ -878,18 +1347,24 @@ class ExecutionStore:
         metric = workflow.get("metric")
         if metric is not None:
             self._metric_rule(metric)
+        if context.get("strategy_candidate") and metric is None:
+            raise ValueError("候选方案的无人值守验证需要指标规则")
+        if workflow.get("monitor_trigger") is not None:
+            trigger = MonitorTrigger.model_validate(workflow["monitor_trigger"])
+            if get_monitor(trigger.monitor_id, trigger.version).get("kind") == "usage":
+                raise ValueError("报表查询需要先确定数值字段才能设置触发条件")
         workspace = str(record["workspace"])
         definition = EXECUTOR_BY_ID[str(record["executor_id"])]
         snapshot = {
             "queued_at": _now(),
             "git_revision": self._git_output(workspace, ["rev-parse", "HEAD"]) or None,
             "git_status": self._git_output(workspace, ["status", "--short"]),
-            "executor_path": shutil.which(definition.command),
+            "executor_path": next(reversed(_executor_command(definition)), None),
         }
         if dataset_manifest is not None:
             snapshot["datasets"] = dataset_manifest(context)
         original_context = json.dumps(context, ensure_ascii=False)
-        queued_context = json.dumps({**context, "dispatch_snapshot": snapshot}, ensure_ascii=False)
+        queued_context = json.dumps({**context, "dispatch_snapshot": snapshot, "monitor_check": None}, ensure_ascii=False)
         if len(queued_context) > 50_000:
             raise ValueError("任务上下文过大")
         with self._connect() as connection:
@@ -948,16 +1423,49 @@ class ExecutionStore:
         except (ValueError, RuntimeError) as error:
             return {"passed": False, "detail": f"指标验收未完成：{error}"}
 
-    def dispatch_queued(self, dataset_manifest: Callable[[dict], list[dict]] | None = None) -> None:
+    def _monitor_ready(self, record: dict, read: Callable[[str, str], dict]) -> bool:
+        context = record["context"]
+        rule = (context.get("workflow") or {}).get("monitor_trigger")
+        if not rule:
+            return True
+        trigger = MonitorTrigger.model_validate(rule)
+        previous = context.get("monitor_check") or {}
+        now = datetime.now(timezone.utc)
+        if previous.get("next_check_at") and previous["next_check_at"] > now.isoformat():
+            return False
+        check = {"checked_at": now.isoformat(), "matched": False,
+                 "next_check_at": (now + timedelta(seconds=trigger.interval_seconds)).isoformat()}
+        try:
+            sample = read(trigger.monitor_id, trigger.version)
+            value = sample["value"]
+            matched = {"<": value < trigger.threshold, "<=": value <= trigger.threshold,
+                       ">": value > trigger.threshold, ">=": value >= trigger.threshold}[trigger.operator]
+            check.update(observation=sample, matched=matched)
+        except ValueError as error:
+            check["error"] = str(error)
         with self._connect() as connection:
-            row = connection.execute(
-                """SELECT id FROM executions WHERE status = 'queued'
+            updated = connection.execute(
+                """UPDATE executions SET context_json = json_set(context_json, '$.monitor_check', json(?))
+                WHERE id = ? AND status = 'queued' AND json(context_json) = json(?)""",
+                (json.dumps(check, ensure_ascii=False), record["id"], json.dumps(context, ensure_ascii=False)),
+            )
+        return bool(updated.rowcount and check["matched"])
+
+    def dispatch_queued(self, dataset_manifest: Callable[[dict], list[dict]] | None = None,
+                        read: Callable[[str, str], dict] = read_monitor) -> None:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT * FROM executions WHERE status = 'queued'
                 AND NOT EXISTS (SELECT 1 FROM executions WHERE status IN ('starting', 'running', 'stopping'))
-                ORDER BY COALESCE(json_extract(context_json, '$.dispatch_snapshot.queued_at'), created_at), id LIMIT 1"""
-            ).fetchone()
-        if not row:
+                ORDER BY COALESCE(json_extract(context_json, '$.dispatch_snapshot.queued_at'), created_at), id"""
+            ).fetchall()
+        for row in rows:
+            record = self._record(row)
+            if self._monitor_ready(record, read):
+                break
+        else:
             return
-        execution_id = str(row["id"])
+        execution_id = str(record["id"])
         try:
             if dataset_manifest is not None:
                 context = self.get(execution_id)["context"]
@@ -977,6 +1485,25 @@ class ExecutionStore:
         record = self.get(execution_id)
         if record["status"] != expected_status:
             raise ValueError("任务状态已改变，无法启动")
+        context = record["context"]
+        trigger = (context.get("workflow") or {}).get("monitor_trigger")
+        if expected_status == "queued" and trigger and not (context.get("monitor_check") or {}).get("matched"):
+            raise ValueError("监控指标尚未满足触发条件")
+        candidate = context.get("strategy_candidate")
+        if candidate:
+            reference = context.get("strategy", {})
+            if not isinstance(candidate, dict) or not isinstance(reference, dict) or not all(
+                isinstance(candidate.get(key), str) and candidate[key].strip()
+                for key in ("strategy_id", "version", "prompt", "reason")
+            ):
+                raise ValueError("方案候选格式无效")
+            strategy = self.get_strategy(candidate["strategy_id"])
+            if strategy["project_id"] != record["project_id"] or reference.get("id") != strategy["id"]:
+                raise ValueError("候选与当前项目或方案不匹配")
+            if strategy["updated_at"] != candidate["version"] or reference.get("version") != candidate["version"]:
+                raise ValueError("候选的方案版本已变化，请重新整理")
+            if not str(reference.get("prompt", "")).startswith(candidate["prompt"]) or candidate["prompt"] not in record["prompt"]:
+                raise ValueError("任务未使用待验证的候选提示词")
         preflight = self.preflight(execution_id)
         if not preflight["ready"]:
             failed = [str(item["label"]) for item in preflight["checks"] if not item["ok"]]
@@ -992,7 +1519,7 @@ class ExecutionStore:
                 raise ValueError("任务状态已改变，无法启动")
         try:
             process = subprocess.Popen(
-                command, cwd=str(record["workspace"]), stdin=subprocess.DEVNULL,
+                command, cwd=str(record["workspace"]), stdin=subprocess.DEVNULL, env=_executor_env(str(record["executor_id"])),
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 encoding="utf-8", errors="replace", bufsize=1,
             )
@@ -1023,12 +1550,29 @@ class ExecutionStore:
             authorization = context.get("authorization") if isinstance(context, dict) else None
             if metric_result and metric_result.get("passed") and isinstance(authorization, dict) and authorization.get("mode") == "autonomous":
                 self.update_decision(execution_id, "accepted", "按本次授权和指标规则自动验收")
+                candidate = context.get("strategy_candidate")
+                if candidate and authorization.get("allow_strategy_updates") is True and current["permission_mode"] == "workspace_write":
+                    self._publish_verified_candidate(execution_id, candidate)
         except Exception as error:
             self._finish(execution_id, "failed", None, str(error))
             self._write_result(execution_id)
         finally:
             with self._lock:
                 self._processes.pop(execution_id, None)
+
+    def _publish_verified_candidate(self, execution_id: str, candidate: dict) -> None:
+        try:
+            saved = self.apply_strategy_prompt(
+                candidate["strategy_id"], execution_id, candidate["version"], candidate["prompt"], candidate["reason"],
+            )
+            result = {"published": True, "version": saved["updated_at"], "detail": "候选已通过验收并发布"}
+        except (KeyError, ValueError) as error:
+            result = {"published": False, "detail": f"候选发布受阻：{error}"}
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE executions SET context_json = json_set(context_json, '$.candidate_result', json(?)) WHERE id = ?",
+                (json.dumps(result, ensure_ascii=False), execution_id),
+            )
 
     def _finish(self, execution_id: str, status: str, exit_code: int | None, error: str | None, metric_result: dict[str, object] | None = None) -> None:
         with self._connect() as connection:
@@ -1120,6 +1664,10 @@ class ExecutionStore:
     def _event_text(event: object) -> str:
         if not isinstance(event, dict):
             return ""
+        if event.get("type") == "final":
+            return str(event.get("text") or "")
+        if event.get("type") == "tool_result":
+            return ""
         if isinstance(event.get("result"), str):
             return str(event["result"])
         item = event.get("item")
@@ -1141,7 +1689,13 @@ class ExecutionStore:
         before = json.loads(before_path.read_text(encoding="utf-8")) if before_path.exists() else {}
         after = self._write_workspace_snapshot(record, "after.json")
         events = self.events(execution_id, 1000)
-        messages = [text for event in events if (text := self._event_text(event))]
+        messages = [
+            text for event in events
+            if isinstance(event, dict) and event.get("type") != "output" and not event.get("is_error")
+            and (text := self._event_text(event).strip()) and not text.startswith("::browser-complete")
+        ]
+        if not messages and all(isinstance(event, dict) and event.get("type") == "output" for event in events):
+            messages = [text for event in events if (text := self._event_text(event).strip())]
         before_files = set(before.get("changed_files") or [])
         after_files = set(after.get("changed_files") or [])
         before_hashes = before.get("file_hashes") or {}
@@ -1242,8 +1796,17 @@ class ExecutionStore:
         changed_count = len(changed) if isinstance(changed, list) else 0
         event_count = int(result.get("event_count") or 0)
         succeeded = record["status"] == "completed" and record["exit_code"] == 0
+        metric = context.get("metric_result") if isinstance(context, dict) else None
+        optimization = context.get("optimization") if isinstance(context, dict) else None
+        goal = optimization.get("request") if isinstance(optimization, dict) else None
+        if isinstance(metric, dict):
+            validation = f"{'指标验收通过' if metric.get('passed') else '指标验收未通过'}：{metric.get('detail', '')}"
+        elif succeeded:
+            validation = "执行器正常退出，任务已完成"
+        else:
+            validation = f"任务状态为 {record['status']}，退出码 {record['exit_code'] if record['exit_code'] is not None else '-'}"
         return {
-            "problem": str(record["prompt"]),
+            "problem": str(goal or record["prompt"]),
             "evidence": [
                 f"本次附加 {len(resources) if isinstance(resources, list) else 0} 项资源上下文",
                 f"执行过程记录 {event_count} 条事件",
@@ -1254,11 +1817,7 @@ class ExecutionStore:
                 if str(record.get("permission_mode")) == "workspace_write"
                 else f"使用 {record['executor_id']} 进行只读分析"
             ),
-            "validation": (
-                "执行器正常退出，任务已完成"
-                if succeeded
-                else f"任务状态为 {record['status']}，退出码 {record['exit_code'] if record['exit_code'] is not None else '-'}"
-            ),
+            "validation": validation,
             "conclusion": str(result.get("final_message") or record.get("error") or "未生成结论"),
         }
 

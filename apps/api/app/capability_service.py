@@ -6,15 +6,18 @@ import re
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
+from collections import Counter
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+from . import script_cli
 
 
 class AiSettingsUpdate(BaseModel):
@@ -39,10 +42,12 @@ class CapabilityImportRequest(BaseModel):
 
 
 class CapabilityUpdate(BaseModel):
+    cli: script_cli.CliGuide | None = None
     name: str | None = Field(default=None, min_length=1)
     type: str | None = Field(default=None, pattern="^(模型|算法|脚本|工具|服务)$")
     summary: str | None = None
     categories: list[str] | None = None
+    purpose_tags: list[str] | None = None
     entrypoints: list[str] | None = None
     runtime: str | None = None
     invocation: str | None = None
@@ -77,9 +82,101 @@ CAPABILITY_TAXONOMY = {
     "模型": ["图像", "文本", "语音", "多模态", "LLM", "Embedding", "检测", "分割", "分类", "生成", "OCR"],
     "算法": ["检测", "分类", "聚类", "分割", "匹配", "跟踪", "检索", "评估", "去重", "特征工程", "几何计算"],
     "脚本": ["文件整理", "批量改名", "格式转换", "数据清洗", "图像处理", "标注处理", "数据采集", "下载同步", "导入导出", "训练辅助", "评估统计", "部署运维", "自动化编排", "调试诊断"],
-    "工具": ["标注工具", "数据管理", "可视化", "开发调试", "训练工具", "推理工具", "运维工具"],
+    "工具": ["标注工具", "数据管理", "可视化", "开发调试", "训练工具", "推理工具", "运维工具", "MCP", "Skill"],
     "服务": ["推理服务", "LLM 服务", "存储服务", "数据服务", "标注服务", "检索服务", "调度服务", "监控服务"],
 }
+
+CAPABILITY_PURPOSES = {
+    "数据整理与转换": ("格式转换、目录整理、导入导出与同步", ("文件整理", "批量改名", "格式转换", "下载同步", "导入导出", "格式互转", "文件重命名")),
+    "数据质量与采样": ("去重、清洗、筛选、抽样与数据集划分", ("数据清洗", "去重", "采样", "抽样", "划分数据集", "数据筛选")),
+    "标注与校验": ("创建、转换、预览和检查标注", ("标注", "annotation", "bounding box")),
+    "图像与媒体处理": ("裁剪、缩放、增强和媒体预处理", ("图像处理", "图像预处理", "裁剪", "缩放", "增强", "视频处理", "音频处理")),
+    "训练与推理": ("训练辅助、模型推理和部署到运行环境", ("训练", "推理", "模型部署", "分割", "检测", "ocr")),
+    "评估与回归": ("指标统计、结果对比和回归验证", ("评估", "统计", "回归", "对比", "基准测试", "benchmark")),
+    "可视化与诊断": ("结果展示、排查错误和定位差异", ("可视化", "诊断", "调试", "报表", "诊断日志")),
+    "自动化与运维": ("流程编排、批处理、调度和监控", ("自动化编排", "批处理", "调度", "监控", "部署运维", "运维工具")),
+}
+
+
+def _search_text(value: Any) -> str:
+    if isinstance(value, list):
+        value = " ".join(str(part) for part in value)
+    return " ".join(unicodedata.normalize("NFKC", str(value or "")).casefold().split())
+
+
+def capability_purposes(record: dict[str, Any]) -> list[str]:
+    selected = record.get("purpose_tags")
+    if isinstance(selected, list) and selected:
+        return [label for label in CAPABILITY_PURPOSES if label in selected]
+    description = " ".join(_search_text(record.get(field)) for field in ("name", "categories"))
+    return [
+        label for label, (_, terms) in CAPABILITY_PURPOSES.items()
+        if any(_search_text(term) in description for term in terms)
+    ]
+
+
+def capability_group(record: dict) -> str:
+    if record.get("source_type") in ("service", "client") or record.get("type") == "服务":
+        return "dynamic"
+    if record.get("source_type") in ("skill", "mcp") or record.get("type") == "工具":
+        return "tools"
+    return "static"
+
+
+def search_capabilities(q: str, statuses: list[str], kind: str, purpose: str, offset: int, limit: int,
+                        exclude_tool_set: bool = False, group: str = "") -> dict[str, Any]:
+    search = _search_text(q)
+    terms = list(dict.fromkeys(search.split()))
+    fields = (
+        ("名称或 ID", 12, ("name", "aliases", "id")),
+        ("用途与标签", 7, ("categories", "purpose_tags")),
+        ("类型", 6, ("type",)),
+        ("运行与入口", 5, ("runtime", "invocation", "entrypoints", "dependencies")),
+        ("输入与输出", 4, ("inputs", "outputs", "parameters")),
+        ("说明", 3, ("summary",)),
+        ("来源", 2, ("source_location", "source_type")),
+    )
+    excluded = set(_read_store().get("tool_set", [])) if exclude_tool_set else set()
+    hits = []
+    for record in list_capabilities():
+        if group and capability_group(record) != group:
+            continue
+        if record.get("id") in excluded or (statuses and record.get("status") not in statuses):
+            continue
+        purposes = capability_purposes(record)
+        texts = {
+            label: " ".join(_search_text(purposes if key == "purpose_tags" else record.get(key)) for key in keys)
+            for label, _, keys in fields
+        }
+        matched = [[(label, weight) for label, weight, _ in fields if term in texts[label]] for term in terms]
+        if any(not group for group in matched):
+            continue
+        score = sum(max(weight for _, weight in group) for group in matched)
+        if search and search == _search_text(record.get("name")):
+            score += 30
+        hits.append((score, {**record, "purposes": purposes, "matched_fields": [
+            label for label, _, _ in fields if any(term in texts[label] for term in terms)
+        ]}))
+
+    def matches_purpose(item: dict) -> bool:
+        return not purpose or (purpose == "未归类" and not item["purposes"]) or purpose in item["purposes"]
+
+    type_counts = Counter(item.get("type") for _, item in hits if matches_purpose(item))
+    purpose_counts = Counter(
+        label for _, item in hits if not kind or item.get("type") == kind
+        for label in item["purposes"] or ["未归类"]
+    )
+    hits = [(score, item) for score, item in hits if (not kind or item.get("type") == kind) and matches_purpose(item)]
+    if terms:
+        hits.sort(key=lambda hit: (-hit[0], _search_text(hit[1].get("name")), hit[1].get("id", "")))
+    return {
+        "items": [item for _, item in hits[offset:offset + limit]],
+        "total": len(hits), "type_counts": dict(type_counts),
+        "purposes": [
+            {"label": label, "summary": summary, "count": purpose_counts[label]}
+            for label, (summary, _) in CAPABILITY_PURPOSES.items()
+        ] + [{"label": "未归类", "summary": "用途尚未识别或填写", "count": purpose_counts["未归类"]}],
+    }
 
 
 def get_capability_taxonomy() -> dict[str, list[str]]:
@@ -99,6 +196,14 @@ def _write_store(data: dict[str, Any]) -> None:
         temporary = _data_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(_data_path)
+
+
+def deepseek_cli_key() -> str:
+    settings = _read_store().get("ai", {})
+    preset = PROVIDER_PRESETS["deepseek"]
+    if settings.get("provider") == "deepseek" and settings.get("base_url", preset["base_url"]).rstrip("/") == preset["base_url"]:
+        return settings.get("api_key") or ""
+    return ""
 
 
 def get_ai_settings() -> dict[str, Any]:
@@ -517,7 +622,7 @@ def draft_task_workflow(goal: str, project: str, strategy: str, resources: list[
     return parse_workflow_reply(content)
 
 
-def parse_workflow_reply(content: str, *, allow_text: bool = False) -> dict[str, Any]:
+def parse_workflow_reply(content: str, *, allow_text: bool = False, intent: str | None = None) -> dict[str, Any]:
     if not isinstance(content, str) or not content.strip():
         raise ValueError("AI 服务没有返回对话内容")
     try:
@@ -529,12 +634,18 @@ def parse_workflow_reply(content: str, *, allow_text: bool = False) -> dict[str,
     try:
         analysis = draft.get("analysis")
         change = draft.get("strategy_change")
-        if isinstance(change, dict):
+        if intent != "task" and isinstance(change, dict):
             prompt, reason = change.get("prompt"), change.get("reason")
             if isinstance(prompt, str) and isinstance(reason, str) and 1 <= len(prompt.strip()) <= 8000 and 1 <= len(reason.strip()) <= 1000:
                 return {"analysis": analysis.strip()[:2000] if isinstance(analysis, str) else reason.strip(),
                         "strategy_change": {"prompt": prompt.strip(), "reason": reason.strip()}}
-        if isinstance(analysis, str) and analysis.strip() and not any(draft.get(key) for key in ("steps", "acceptance", "handoff")):
+        if intent == "solution" and ("strategy_change" in draft or any(key in draft for key in ("steps", "acceptance", "handoff"))):
+            raise ValueError
+        if intent == "task" and "strategy_change" in draft and "steps" not in draft:
+            raise ValueError
+        if intent == "solution" or not any(draft.get(key) for key in ("steps", "acceptance", "handoff")):
+            if not isinstance(analysis, str) or not analysis.strip():
+                raise ValueError
             return {"analysis": analysis.strip()[:2000]}
         steps = draft["steps"]
         acceptance = draft["acceptance"]
@@ -547,11 +658,27 @@ def parse_workflow_reply(content: str, *, allow_text: bool = False) -> dict[str,
             raise ValueError
         if any(not isinstance(value, str) or not 1 <= len(value.strip()) <= 1000 for value in [*steps, acceptance, handoff]):
             raise ValueError
+        if intent == "task":
+            goal = draft.get("goal")
+            template = draft.get("reusable_prompt")
+            missing = draft.get("missing", [])
+            if not all(isinstance(value, str) and 1 <= len(value.strip()) <= 4000 for value in (goal, template)):
+                raise ValueError
+            if not isinstance(missing, list) or len(missing) > 12 or any(
+                not isinstance(item, str) or not 1 <= len(item.strip()) <= 300 for item in missing
+            ):
+                raise ValueError
     except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        if intent:
+            raise ValueError("整理结果缺少有效字段，请补充任务信息后重新整理") from error
+        if allow_text:
+            analysis = draft.get("analysis") if isinstance(draft, dict) else None
+            return {"analysis": analysis.strip()[:4000] if isinstance(analysis, str) and analysis.strip() else content.strip()[:4000]}
         raise ValueError("AI 返回的流程格式无效，请重新起草") from error
     analysis = draft.get("analysis")
     reusable_prompt = draft.get("reusable_prompt")
     return {
+        **({"goal": goal.strip(), "missing": [item.strip() for item in missing]} if intent == "task" else {}),
         "reusable_prompt": reusable_prompt.strip()[:4000] if isinstance(reusable_prompt, str) else "",
         "analysis": analysis.strip()[:2000] if isinstance(analysis, str) else "",
         "steps": [step.strip() for step in steps],
@@ -644,8 +771,57 @@ def _analyze_with_llm(inventory: dict[str, Any], excerpts: str, payload: Capabil
     return _extract_json(body["choices"][0]["message"]["content"])
 
 
+def _local_tool_manifest(location: str, kind: str) -> dict:
+    path = Path(location).expanduser().resolve()
+    if kind == "skill" and path.is_dir():
+        path = path / "SKILL.md"
+    if not path.is_file() or path.stat().st_size > 262144:
+        raise ValueError("请填写可读取的本地配置文件，大小不超过 256 KiB")
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        raise ValueError("无法读取本地配置文件") from None
+    if kind == "skill":
+        if path.name.lower() != "skill.md":
+            raise ValueError("请选择 SKILL.md 或其所在目录")
+        header = text.split("---", 2)[1] if text.startswith("---") and text.count("---") >= 2 else ""
+        fields = dict(re.findall(r"(?m)^(name|description):[ \t]*(.+)$", header))
+        entries = [(fields.get("name", path.parent.name).strip(" \"'"), fields.get("description", "本地 Skill").strip(" \"'")[:300])]
+    else:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            raise ValueError("请提供 JSON 格式的 MCP 配置") from None
+        servers = (data.get("mcpServers") or data.get("servers")) if isinstance(data, dict) else None
+        if not isinstance(servers, dict) or not servers:
+            raise ValueError("未找到 mcpServers 或 servers 配置")
+        entries = [(name, "本地 MCP 服务配置") for name, config in servers.items()
+                   if isinstance(config, dict) and (config.get("command") or config.get("url"))]
+    label = "Skill" if kind == "skill" else "MCP"
+    return {
+        "analysis_mode": "本地清单", "inventory": {"name": path.name, "file_count": 1, "extensions": {}, "entry_candidates": []},
+        "analysis": {"project_name": path.name, "project_kind": label, "project_summary": "登记本地工具入口，供后续适配。",
+                     "capabilities": [{"name": name, "type": "工具", "summary": summary, "categories": [label],
+                                       "entrypoints": [path.name], "runtime": label, "invocation": "本地配置", "confidence": 1}
+                                      for name, summary in entries if name.strip()]},
+    }
+
+
 def analyze_capability_source(payload: CapabilityAnalyzeRequest) -> dict[str, Any]:
+    if payload.source_type in ("skill", "mcp"):
+        return _local_tool_manifest(payload.location, payload.source_type)
     if payload.source_type == "local":
+        path = Path(payload.location).expanduser()
+        if path.suffix.lower() == ".py" and path.is_file():
+            inventory = {"name": path.stem, "root": str(path.resolve().parent), "file_count": 1,
+                         "extensions": {".py": 1}, "entry_candidates": [path.name]}
+            analysis = _normalize_analysis(_heuristic_analysis(inventory, "脚本"))
+            candidate = analysis["capabilities"][0]
+            script_cli.enrich(candidate, inventory["root"])
+            candidate["summary"] = f"Python 脚本 {path.name}，请补充用途和运行条件"
+            analysis["project_summary"] = "已静态检查单个 Python 脚本"
+            return {"analysis_mode": "静态解析", "inventory": inventory, "analysis": analysis, "ai": get_ai_settings()}
+    if payload.source_type in ("local", "client"):
         inventory, excerpts = _scan_local(payload.location)
     elif payload.source_type == "github":
         inventory, excerpts = _scan_github(payload.location)
@@ -664,6 +840,8 @@ def analyze_capability_source(payload: CapabilityAnalyzeRequest) -> dict[str, An
             raise
         analysis = _normalize_analysis(_heuristic_analysis(inventory, payload.preferred_type, payload.group))
         mode = "inventory-only"
+    for candidate in analysis["capabilities"]:
+        script_cli.enrich(candidate, inventory.get("root", "") if payload.source_type in ("local", "client") else "")
     return {"analysis_mode": mode, "inventory": inventory, "analysis": analysis, "ai": get_ai_settings()}
 
 
@@ -674,9 +852,16 @@ def import_capabilities(payload: CapabilityImportRequest) -> dict[str, Any]:
     reused = []
     source_location = _github_repository(payload.location)[2] if payload.source_type == "github" else payload.location
     for capability in payload.capabilities:
+        capability = {key: value for key, value in capability.items() if key not in ("monitor", "id", "status")}
+        if capability.get("cli"):
+            capability["cli"] = script_cli.CliGuide.model_validate(capability["cli"]).model_dump()
         existing = next((item for item in records if item.get("source_location") == source_location and item.get("name") == capability.get("name")), None)
+        if existing and existing.get("monitor"):
+            continue
         if existing:
             if existing.get("status") != "published":
+                if existing.get("cli"):
+                    capability.pop("cli", None)
                 existing.update(capability)
                 existing["project_summary"] = payload.project_summary
                 if existing.get("status") == "deleted":
@@ -762,6 +947,7 @@ def update_capability(capability_id: str, changes: dict[str, Any]) -> dict[str, 
             return None
         record.update(changes)
         if record.get("status") == "deleted":
+            data.get("monitor_keys", {}).pop(capability_id, None)
             data["tool_set"] = [item for item in data.get("tool_set", []) if item != capability_id]
         _write_store(data)
         return record
@@ -779,6 +965,8 @@ def update_capability_status_batch(capability_ids: list[str], next_status: str) 
             records[capability_id]["status"] = next_status
         if next_status == "deleted":
             removed_ids = set(requested)
+            for capability_id in removed_ids:
+                data.get("monitor_keys", {}).pop(capability_id, None)
             data["tool_set"] = [item for item in data.get("tool_set", []) if item not in removed_ids]
         _write_store(data)
         return {"updated_count": len(requested), "items": [records[capability_id] for capability_id in requested]}
@@ -791,6 +979,7 @@ def delete_capability(capability_id: str) -> bool:
     if not record:
         return False
     record["status"] = "deleted"
+    data.get("monitor_keys", {}).pop(capability_id, None)
     data["tool_set"] = [item for item in data.get("tool_set", []) if item != capability_id]
     _write_store(data)
     return True

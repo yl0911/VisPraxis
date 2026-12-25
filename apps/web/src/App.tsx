@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ChatReply } from "./ChatReply";
+import { RunLog, RunChanges, RunSnapshot } from "./RunRecord";
+import { MonitorCenter, MonitorEditor, MonitorCondition, MonitorStatus, ObservationText, ReportSelector, useMonitors, type Monitor, type Observation, type MonitorTrigger, type MonitorCheck, type TriggerForm } from "./Monitors";
 import {
   Activity,
   Archive,
   ArrowRight,
   BarChart3,
-  Bot,
   Box,
   Boxes,
   Check,
@@ -75,7 +77,43 @@ interface ExecutorInfo {
   executable?: string | null;
   supports_parallel: boolean;
 }
+interface CliChatEvent {
+  kind: string;
+  text?: string;
+  output?: string;
+  exit_code?: number;
+  truncated?: boolean;
+}
+
+async function readChatResponse(response: Response, onEvent: (event: CliChatEvent) => void) {
+  if (!response.headers.get("content-type")?.includes("application/x-ndjson") || !response.body) {
+    return response.json();
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("CLI 连接中断，未收到执行结论");
+      buffer += value;
+      let newline = buffer.indexOf("\n");
+      while (newline !== -1) {
+        const event = JSON.parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        if (event.kind === "result") return event.payload;
+        if (event.kind === "error") throw new Error(event.text);
+        if (event.kind !== "heartbeat") onEvent(event);
+        newline = buffer.indexOf("\n");
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
 interface TaskAnalysisTurn {
+  observation?: Observation;
+  events?: CliChatEvent[];
   delivery?: "pending" | "failed";
   error?: string;
   executor?: string;
@@ -84,7 +122,29 @@ interface TaskAnalysisTurn {
   reply: string;
 }
 
+function ChatExecutionEvents({ turn }: { turn: TaskAnalysisTurn }) {
+  const reply = turn.reply.trim();
+  const events = (turn.events ?? []).filter((event) => {
+    if (event.kind === "delta") return false;
+    if (turn.delivery || event.kind !== "message" || !event.text) return true;
+    return event.text.trim() !== reply && !(event.truncated && reply.startsWith(event.text));
+  });
+  if (!events.length) return null;
+
+  return <details className="chat-codex-events" open={turn.delivery === "pending"}>
+    <summary>执行过程 · {events.length}</summary>
+    {events.map((event, index) => <div className="chat-codex-event" key={index}>
+      {event.kind === "message" ? <ChatReply text={event.text ?? ""} /> : <>
+        <small>{event.kind === "command_started" ? "运行命令" : event.kind === "command_finished" ? `命令结束 · 退出码 ${event.exit_code ?? "—"}` : event.text}</small>
+        {event.kind.startsWith("command_") && event.text && <pre><code>{event.text}</code></pre>}
+        {event.output && <pre>{event.output}</pre>}
+      </>}
+    </div>)}
+  </details>;
+}
+
 interface StrategyPromptProposal {
+  turnIndex?: number;
   strategy_id: string;
   version: string;
   before: string;
@@ -93,6 +153,8 @@ interface StrategyPromptProposal {
 }
 
 interface WorkflowProposal {
+  turnIndex?: number;
+  missing?: string[];
   goal: string;
   steps: string[];
   acceptance: string;
@@ -100,7 +162,71 @@ interface WorkflowProposal {
   reusablePrompt: string;
 }
 
-function readTaskChat(key: string): { turns: TaskAnalysisTurn[]; proposal?: WorkflowProposal } | undefined {
+interface StoredTaskChat {
+  turns: TaskAnalysisTurn[];
+  proposal?: WorkflowProposal;
+  strategyProposal?: StrategyPromptProposal;
+  branchId?: string;
+}
+
+const cardFields = {
+  goal: "任务目标", steps: "执行步骤", acceptance: "验收条件", handoff: "转人工条件", reusablePrompt: "标准提示词",
+} as const;
+type CardField = keyof typeof cardFields;
+
+function SolutionPromptDiff({ before, prompt }: StrategyPromptProposal) {
+  const previous = before.split("\n");
+  const next = prompt.split("\n");
+  let start = 0;
+  while (start < previous.length && previous[start] === next[start]) start++;
+  let tail = 0;
+  while (tail < Math.min(previous.length, next.length) - start && previous.at(-tail - 1) === next.at(-tail - 1)) tail++;
+  const render = (lines: string[], kind: "before" | "after") => <pre>
+    {lines.slice(0, start).join("\n")}{start > 0 && "\n"}
+    <mark className={kind}>{lines.slice(start, lines.length - tail).join("\n")}</mark>
+    {tail > 0 && "\n"}{tail > 0 && lines.slice(-tail).join("\n")}
+  </pre>;
+  return <>
+    <p>原文</p>{render(previous, "before")}
+    <p>候选内容</p>{render(next, "after")}
+  </>;
+}
+
+function TaskProposalPreview({ current, proposal, busy, canRun, onApply }: {
+  current: WorkflowProposal;
+  proposal: WorkflowProposal;
+  busy: boolean;
+  canRun: boolean;
+  onApply: (card: WorkflowProposal, run: boolean) => void;
+}) {
+  const [excluded, setExcluded] = useState<CardField[]>([]);
+  const changed = (Object.keys(cardFields) as CardField[]).filter((field) => String(current[field]) !== String(proposal[field]));
+  const selected = changed.filter((field) => !excluded.includes(field));
+  const card = { ...current };
+  for (const field of selected) Object.assign(card, { [field]: proposal[field] });
+  const display = (value: string | string[]) => Array.isArray(value) ? value.join("\n") : value;
+  const complete = card.goal.trim() && card.steps.length && card.acceptance.trim() && card.handoff.trim();
+  return <div className="task-chat-proposal">
+    <b>任务卡建议 · {changed.length ? `${changed.length} 项变更` : "与当前任务卡一致"}</b>
+    {proposal.missing?.length ? <p>待补充：{proposal.missing.join("、")}</p> : null}
+    {changed.map((field) => <details key={field} open={field === "goal"}>
+      <summary>
+        <label><input type="checkbox" checked={!excluded.includes(field)} onChange={(event) =>
+          setExcluded(event.target.checked ? excluded.filter((item) => item !== field) : [...excluded, field])
+        } />{cardFields[field]}</label>
+      </summary>
+      {display(current[field]) && <pre>{`原值\n${display(current[field])}`}</pre>}
+      <pre>{`建议\n${display(proposal[field])}`}</pre>
+    </details>)}
+    <div className="chat-task-actions">
+      <button type="button" className="btn" disabled={busy || !selected.length || !card.goal.trim()} onClick={() => onApply(card, false)}>保存所选到任务卡</button>
+      {canRun && <button type="button" className="btn primary" disabled={busy || !complete || !!proposal.missing?.length}
+        onClick={() => onApply(card, true)}>按当前权限执行</button>}
+    </div>
+  </div>;
+}
+
+function readTaskChat(key: string): StoredTaskChat | undefined {
   try {
     const stored = window.localStorage.getItem(key);
     if (!stored) return;
@@ -111,15 +237,17 @@ function readTaskChat(key: string): { turns: TaskAnalysisTurn[]; proposal?: Work
   }
 }
 
-function storeTaskChat(key: string, turns: TaskAnalysisTurn[], proposal?: WorkflowProposal) {
+function storeTaskChat(key: string, chat: StoredTaskChat) {
   try {
-    window.localStorage.setItem(key, JSON.stringify({ turns, proposal }));
+    window.localStorage.setItem(key, JSON.stringify(chat));
   } catch {
     // Keep the in-memory conversation available if local storage is unavailable.
   }
 }
 
-interface ExecutionInfo {
+export interface ExecutionInfo {
+  started_at?: string | null;
+  finished_at?: string | null;
   id: string;
   title: string;
   prompt: string;
@@ -136,8 +264,15 @@ interface ExecutionInfo {
   decision_note?: string;
   decided_at?: string | null;
   is_baseline?: boolean | number;
-  context?: { reusable_prompt?: string; analysis_turns?: TaskAnalysisTurn[]; metric_result?: { passed: boolean; detail: string; value?: number }; dispatch_snapshot?: { queued_at: string; datasets?: { name: string; root: string; group_count: number; digest: string }[]; git_revision: string | null; git_status: string; executor_path: string | null }; workflow?: { steps: string[]; acceptance: string; handoff: string; metric?: { file: string; key: string; operator: ">=" | "<="; threshold: number } }; resources?: ContextOption[]; strategy?: { id: string; name: string; prompt?: string; kind?: "main" | "child" | "special"; parent_id?: string | null; main_id?: string; main_name?: string; path?: string[]; learning_count?: number }; trigger?: { source: string; label: string }; optimization?: { mode: "diagnose" | "optimize" | "extend" | "validate"; request: string; contract_version: number }; authorization?: { mode: "supervised" | "autonomous"; allow_strategy_updates?: boolean; allow_capability_generation?: boolean } };
+  context?: { monitor_check?: MonitorCheck; strategy_candidate?: StrategyPromptProposal; candidate_result?: { published: boolean; detail: string; version?: string }; reusable_prompt?: string; analysis_turns?: TaskAnalysisTurn[]; metric_result?: { passed: boolean; detail: string; value?: number }; dispatch_snapshot?: { queued_at: string; datasets?: { name: string; root: string; group_count: number; digest: string }[]; git_revision: string | null; git_status: string; executor_path: string | null }; workflow?: { monitor_trigger?: MonitorTrigger; steps: string[]; acceptance: string; handoff: string; metric?: { file: string; key: string; operator: ">=" | "<="; threshold: number } }; resources?: ContextOption[]; strategy?: { id: string; name: string; version?: string; prompt?: string; kind?: "main" | "child" | "special"; parent_id?: string | null; main_id?: string; main_name?: string; path?: string[]; learning_count?: number }; trigger?: { source: string; label: string }; optimization?: { mode: "diagnose" | "optimize" | "extend" | "validate"; request: string; contract_version: number }; authorization?: { mode: "supervised" | "autonomous"; allow_strategy_updates?: boolean; allow_capability_generation?: boolean } };
 }
+type WorkspaceFocus = { projectId: string; executionId: string; revision: number; panel?: "chat" | "run" };
+
+const executionStatusLabels: Record<ExecutionInfo["status"], string> = {
+  draft: "草稿", queued: "排队中", starting: "启动中", running: "运行中", stopping: "正在停止",
+  completed: "已完成", failed: "执行失败", cancelled: "已取消", interrupted: "已中断",
+};
+
 interface ProjectInfo {
   id: string;
   name: string;
@@ -145,6 +280,12 @@ interface ProjectInfo {
   git_branch?: string | null;
   created_at: string;
   context?: { resources?: ContextOption[] };
+}
+interface ProjectSelection {
+  projects: ProjectInfo[];
+  activeProjectId: string;
+  projectStatus: "loading" | "ready" | "error";
+  onSelectProject: (id: string) => void;
 }
 interface StrategyInfo {
   id: string;
@@ -154,7 +295,7 @@ interface StrategyInfo {
   prompt: string;
   executor_id: string;
   permission_mode: "read_only" | "workspace_write";
-  context: { resources?: ContextOption[] };
+  context: { resources?: ContextOption[]; partition_origin?: PartitionOrigin; business_sources?: Partial<SolutionSources>; solution_key?: string };
   source_execution_id?: string | null;
   parent_strategy_id?: string | null;
   strategy_kind: "main" | "child" | "special";
@@ -179,7 +320,8 @@ interface ContextOption {
   branches?: string[];
   dataset_version?: { category: string; branch: string; version: string };
 }
-interface ExecutionResultInfo {
+export interface ExecutionResultInfo {
+  execution_id: string;
   status: string;
   exit_code?: number | null;
   final_message: string;
@@ -240,7 +382,8 @@ interface ExecutionComparison {
   parent: { status: string; exit_code?: number | null; changed_count: number; event_count: number; final_message: string };
   current: { status: string; exit_code?: number | null; changed_count: number; event_count: number; final_message: string };
 }
-interface ExecutionPreflight {
+export interface ExecutionPreflight {
+  execution_id: string;
   ready: boolean;
   checks: { id: string; label: string; ok: boolean; detail: string }[];
   warnings: string[];
@@ -248,32 +391,6 @@ interface ExecutionPreflight {
   git_status: string;
 }
 
-function executionEventText(event: unknown): string {
-  if (!event || typeof event !== "object") return "";
-  const value = event as Record<string, unknown>;
-  if (typeof value.result === "string") return value.result;
-  if (value.type === "output" && typeof value.text === "string") return value.text;
-  if (value.item && typeof value.item === "object") {
-    const item = value.item as Record<string, unknown>;
-    if (["agent_message", "assistant_message"].includes(String(item.type))) return String(item.text || item.content || "");
-    if (item.type === "command_execution") return String(item.command || item.aggregated_output || "正在执行命令");
-  }
-  if (value.message && typeof value.message === "object") {
-    const content = (value.message as Record<string, unknown>).content;
-    if (Array.isArray(content)) return content.map((block) => block && typeof block === "object" && "text" in block ? String((block as { text: unknown }).text) : "").filter(Boolean).join("\n");
-  }
-  return "";
-}
-function executionEventIsKey(event: unknown): boolean {
-  if (!event || typeof event !== "object") return false;
-  const value = event as Record<string, unknown>;
-  if (typeof value.result === "string") return true;
-  if (value.item && typeof value.item === "object") {
-    const item = value.item as Record<string, unknown>;
-    return ["agent_message", "assistant_message"].includes(String(item.type));
-  }
-  return !!(value.message && typeof value.message === "object");
-}
 type View = "overview" | "preprocess" | "solutions" | "models" | "postprocess";
 const taskNames = {
   localization: "检测",
@@ -291,13 +408,14 @@ const subNav: Record<View, string[]> = {
   overview: ["工作台"],
   preprocess: ["数据管理", "数据源", "数据同步", "数据集", "标注/编辑"],
   solutions: ["解决方案"],
-  models: ["能力资产", "接入与生成", "版本与适配", "使用记录"],
+  models: ["能力资产", "接入与生成", "监控服务", "使用记录"],
   postprocess: ["结果资产", "人工复核", "收纳规则", "导出任务"],
 };
+const defaultDataPage = subNav.preprocess.indexOf("数据源");
 const viewDescriptions: Record<View, string> = {
   overview: "本地项目数据与能力的一体化工作区",
   preprocess: "数据来源、标准化信息与处理资产",
-  solutions: "按项目业务边界呈现动态策略与优化流程",
+  solutions: "复用项目开发方案与查看实际运行",
   models: "全局可调用的模型、算法、脚本、工具与服务资产",
   postprocess: "处理结果、复核与导出任务",
 };
@@ -361,12 +479,47 @@ export function App() {
   const [data, setData] = useState<Payload>();
   const [view, setView] = useState<View>("overview");
   const [subPage, setSubPage] = useState(0);
+  const [dataPage, setDataPage] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<string>();
   const [filter, setFilter] = useState<PredictionStatus | "all">("all");
   const [search, setSearch] = useState("");
   const [notice, setNotice] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [workspaceFocus, setWorkspaceFocus] = useState<{ projectId: string; executionId: string; revision: number }>();
+  const [workspaceFocus, setWorkspaceFocus] = useState<WorkspaceFocus>();
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [projectStatus, setProjectStatus] = useState<ProjectSelection["projectStatus"]>("loading");
+  const [selectedProjectId, setSelectedProjectId] = useState(() => window.localStorage.getItem("vispraxis:current-project") || "");
+  const activeProjectId = projects.find((project) => project.id === selectedProjectId)?.id || projects[0]?.id || "";
+  const selectProject = (id: string) => {
+    setWorkspaceFocus(undefined);
+    setSelectedProjectId(id);
+  };
+  const projectSelection: ProjectSelection = { projects, activeProjectId, projectStatus, onSelectProject: selectProject };
+
+  useEffect(() => {
+    const request = new AbortController();
+    fetch("/api/projects", { signal: request.signal })
+      .then((response) => response.ok ? response.json() : Promise.reject())
+      .then((payload: { items: ProjectInfo[] }) => {
+        if (request.signal.aborted) return;
+        setProjects(payload.items);
+        setProjectStatus("ready");
+      })
+      .catch(() => { if (!request.signal.aborted) setProjectStatus("error"); });
+    return () => request.abort();
+  }, []);
+  useEffect(() => {
+    if (projectStatus === "ready") window.localStorage.setItem("vispraxis:current-project", activeProjectId);
+  }, [activeProjectId, projectStatus]);
+
+  const saveProject = (project: ProjectInfo, select: boolean) => {
+    setProjects((items) => items.some((item) => item.id === project.id)
+      ? items.map((item) => item.id === project.id ? project : item)
+      : [...items, project]);
+    setProjectStatus("ready");
+    if (select) selectProject(project.id);
+  };
+
   useEffect(() => {
     fetch("/api/dashboard")
       .then((r) => (r.ok ? r.json() : Promise.reject()))
@@ -415,6 +568,11 @@ export function App() {
       </main>
     );
   const selected = data.images.find((x) => x.id === selectedId) ?? images[0];
+  const dataCenterActive = !settingsOpen && view === "preprocess";
+  const openDataCenter = () => {
+    setDataPage((current) => current ?? defaultDataPage);
+    setView("preprocess");
+  };
   return (
     <div className="shell handheld-shell">
       <aside className="sidebar">
@@ -428,6 +586,11 @@ export function App() {
               className={!settingsOpen && view === id ? "active" : ""}
               onClick={() => {
                 setSettingsOpen(false);
+                if (id === "preprocess") {
+                  openDataCenter();
+                  return;
+                }
+                if (id === "overview") setWorkspaceFocus(undefined);
                 setView(id);
                 setSubPage(0);
               }}
@@ -451,14 +614,29 @@ export function App() {
         {settingsOpen ? <SystemSettings /> : <>
         {view === "overview" &&
           <LocalWorkspace
+            key={activeProjectId}
+            {...projectSelection}
             data={data}
-            focus={workspaceFocus}
-            openData={() => { setView("preprocess"); setSubPage(0); }}
+            focus={workspaceFocus?.projectId === activeProjectId ? workspaceFocus : undefined}
+            onSaveProject={saveProject}
+            onRemoveProject={(project) => {
+              setProjects((items) => items.filter((item) => item.id !== project.id));
+              setNotice(`已移除本地项目「${project.name}」`);
+            }}
+            openData={openDataCenter}
             openCapabilities={() => { setView("models"); setSubPage(0); }}
           />}
-        {view === "preprocess" && <div className="center-page"><nav className="center-horizontal-nav"><span><ImageIcon size={16} /><b>数据中心</b></span><div>{subNav.preprocess.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}>{label}</button>)}</div></nav><section className="center-page-content"><ImageDataCenter page={subPage} /></section></div>}
-        {view === "solutions" && <StrategyLibrary openWorkspace={(projectId, executionId) => { setWorkspaceFocus({ projectId, executionId, revision: Date.now() }); setView("overview"); setSubPage(0); }} />}
-        {view === "models" && <div className="center-page"><nav className="center-horizontal-nav"><span><Boxes size={16} /><b>能力中心</b></span><div>{subNav.models.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}>{label}</button>)}</div></nav><section className="center-page-content">{subPage < 2 ? <CapabilityCenter page={subPage} /> : <Reserved title={subNav.models[subPage]} />}</section></div>}
+        {view === "solutions" && <SolutionCenter key={activeProjectId} {...projectSelection} openProjectWorkspace={() => {
+          setWorkspaceFocus(undefined);
+          setView("overview");
+          setSubPage(0);
+        }} openWorkspace={(projectId, executionId, panel) => {
+          setSelectedProjectId(projectId);
+          setWorkspaceFocus({ projectId, executionId, panel, revision: Date.now() });
+          setView("overview");
+          setSubPage(0);
+        }} />}
+        {view === "models" && <div className="center-page"><nav className="center-horizontal-nav"><span><Boxes size={16} /><b>能力中心</b></span><div>{subNav.models.map((label, index) => <button className={subPage === index ? "active" : ""} onClick={() => setSubPage(index)} key={label}>{label}</button>)}</div></nav><section className="center-page-content">{subPage < 3 ? <CapabilityCenter page={subPage} /> : <Reserved title={subNav.models[subPage]} />}</section></div>}
         {view === "postprocess" &&
           (subPage === 0 ? (
             <Postprocess />
@@ -466,6 +644,14 @@ export function App() {
             <Reserved title={subNav[view][subPage]} />
           ))}
         </>}
+        {dataPage !== null && <div className="center-page" hidden={!dataCenterActive}>
+          <nav className="center-horizontal-nav" aria-label="数据中心功能">
+            <span><ImageIcon size={16} /><b>数据中心</b></span>
+            <div>{subNav.preprocess.map((label, index) => <button type="button" className={dataPage === index ? "active" : ""}
+              aria-pressed={dataPage === index} onClick={() => setDataPage(index)} key={label}>{label}</button>)}</div>
+          </nav>
+          <ImageDataCenter page={dataPage} active={dataCenterActive} />
+        </div>}
       </main>
       {notice && (
         <div className="toast">
@@ -483,14 +669,23 @@ export function App() {
 function LocalWorkspace({
   data,
   focus,
+  projects,
+  activeProjectId,
+  projectStatus,
+  onSelectProject,
+  onSaveProject,
+  onRemoveProject,
   openData,
   openCapabilities,
-}: {
+}: ProjectSelection & {
   data: Payload;
-  focus?: { projectId: string; executionId: string; revision: number };
+  focus?: WorkspaceFocus;
+  onSaveProject: (project: ProjectInfo, select: boolean) => void;
+  onRemoveProject: (project: ProjectInfo) => void;
   openData: () => void;
   openCapabilities: () => void;
 }) {
+  const activeProject = projects.find((item) => item.id === activeProjectId);
   const [executors, setExecutors] = useState<ExecutorInfo[]>([]);
   const [activeExecutor, setActiveExecutor] = useState("codex");
   const [prompt, setPrompt] = useState("");
@@ -501,7 +696,7 @@ function LocalWorkspace({
   const [executionFamilies, setExecutionFamilies] = useState<ExecutionFamily[]>([]);
   const [selectedExecution, setSelectedExecution] = useState<string>();
   const [taskMessage, setTaskMessage] = useState("");
-  const [executionEvents, setExecutionEvents] = useState<unknown[]>([]);
+  const [executionLog, setExecutionLog] = useState<{ id: string; events: unknown[]; error?: string }>();
   const [executionResult, setExecutionResult] = useState<ExecutionResultInfo | null>(null);
   const [executionLineage, setExecutionLineage] = useState<ExecutionLineageItem[]>([]);
   const [executionComparison, setExecutionComparison] = useState<ExecutionComparison | null>(null);
@@ -510,15 +705,17 @@ function LocalWorkspace({
   const [decisionNote, setDecisionNote] = useState("");
   const [contextOptions, setContextOptions] = useState<ContextOption[]>([]);
   const [contextLoading, setContextLoading] = useState(false);
-  const [selectedContexts, setSelectedContexts] = useState<ContextOption[]>([]);
+  const [selectedContexts, setSelectedContexts] = useState<ContextOption[]>(() => activeProject?.context?.resources || []);
   const [contextPicker, setContextPicker] = useState<"project-data" | "project-capability" | "draft-data" | "draft-capability" | null>(null);
   const [contextSearch, setContextSearch] = useState("");
+  const [capabilityPage, setCapabilityPage] = useState(0);
+  const pickerIsCapability = contextPicker?.endsWith("capability") ?? false;
+  const capabilityPickerSearch = useCapabilitySearch({ query: contextSearch, page: capabilityPage, enabled: pickerIsCapability });
   const [draftResources, setDraftResources] = useState<ContextOption[]>([]);
   const [newTaskResources, setNewTaskResources] = useState<ContextOption[] | null>(null);
   const [newChatRevision, setNewChatRevision] = useState(0);
-  const [projects, setProjects] = useState<ProjectInfo[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState("");
   const [projectPicker, setProjectPicker] = useState(false);
+  const [removingProject, setRemovingProject] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [projectPath, setProjectPath] = useState("");
   const [projectRoots, setProjectRoots] = useState<string[]>([]);
@@ -531,10 +728,18 @@ function LocalWorkspace({
   const [leftPaneWidth, setLeftPaneWidth] = useState(260);
   const [rightPaneWidth, setRightPaneWidth] = useState(280);
   const [dismissedStrategySuggestions, setDismissedStrategySuggestions] = useState<Set<string>>(new Set());
-  const loadExecutions = (projectId = activeProjectId, preserveNewTask = true) => Promise.all([
-    fetch(`/api/executions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`).then((response) => response.ok ? response.json() : Promise.reject()),
-    projectId ? fetch(`/api/execution-families?project_id=${encodeURIComponent(projectId)}`).then((response) => response.ok ? response.json() : Promise.reject()) : Promise.resolve({ items: [] }),
-  ]).then(([executionPayload, familyPayload]: [{ items: ExecutionInfo[] }, { items: ExecutionFamily[] }]) => {
+  const [solutionPlacement, setSolutionPlacement] = useState<{ parents: StrategyInfo[]; target: string; name: string }>();
+  const [savingSolution, setSavingSolution] = useState(false);
+  const [solutionPlacementError, setSolutionPlacementError] = useState("");
+  const loadExecutions = async (projectId = activeProjectId, preserveNewTask = true, includeId = selectedExecution, signal?: AbortSignal) => {
+    if (!projectId) return [];
+    const projectQuery = `?project_id=${encodeURIComponent(projectId)}`;
+    const [executionPayload, familyPayload]: [{ items: ExecutionInfo[] }, { items: ExecutionFamily[] }] = await Promise.all([
+      fetch(`/api/executions${projectQuery}${includeId ? `&include_id=${encodeURIComponent(includeId)}` : ""}`, { signal })
+        .then((response) => response.ok ? response.json() : Promise.reject()),
+      fetch(`/api/execution-families${projectQuery}`, { signal }).then((response) => response.ok ? response.json() : Promise.reject()),
+    ]);
+    if (signal?.aborted) return [];
     setExecutions(executionPayload.items);
     setExecutionFamilies(familyPayload.items);
     setSelectedExecution((current) => {
@@ -542,43 +747,64 @@ function LocalWorkspace({
       if (!current && preserveNewTask) return undefined;
       return familyPayload.items[0]?.latest_id;
     });
-  });
+    return executionPayload.items;
+  };
   useEffect(() => {
-    fetch("/api/executors")
-      .then((response) => response.ok ? response.json() : Promise.reject())
-      .then((payload: { items: ExecutorInfo[] }) => {
-        setExecutors(payload.items);
-        const firstAvailable = payload.items.find((item) => item.available);
-        if (firstAvailable) setActiveExecutor(firstAvailable.id);
-      })
-      .catch(() => setExecutors([]));
-    fetch("/api/projects").then((response) => response.json()).then((payload: { items: ProjectInfo[] }) => {
-      setProjects(payload.items);
-      const first = payload.items.find((item) => item.id === focus?.projectId) || payload.items[0];
-      if (first) { setActiveProjectId(first.id); setSelectedContexts(first.context?.resources || []); loadExecutions(first.id).catch(() => setTaskMessage("任务记录读取失败")); }
-    }).catch(() => setTaskMessage("项目列表读取失败"));
+    const request = new AbortController();
+    let checking = false;
+    const refreshExecutors = async () => {
+      if (checking || document.hidden) return;
+      checking = true;
+      try {
+        const response = await fetch("/api/executors", { signal: request.signal, cache: "no-store" });
+        if (!response.ok) return;
+        const { items }: { items: ExecutorInfo[] } = await response.json();
+        if (request.signal.aborted) return;
+        setExecutors(items);
+        const firstAvailable = items.find((item) => item.available);
+        if (firstAvailable) setActiveExecutor((current) => items.some((item) => item.id === current && item.available) ? current : firstAvailable.id);
+      } catch {
+        // Keep the last known state while the API restarts.
+      } finally {
+        checking = false;
+      }
+    };
+    void refreshExecutors();
+    const timer = window.setInterval(refreshExecutors, 10000);
+    window.addEventListener("focus", refreshExecutors);
+    document.addEventListener("visibilitychange", refreshExecutors);
+    return () => {
+      request.abort();
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshExecutors);
+      document.removeEventListener("visibilitychange", refreshExecutors);
+    };
   }, []);
   useEffect(() => {
     if (!activeProjectId) return;
     setFullAuthorization(window.localStorage.getItem(`vispraxis:autonomy:${activeProjectId}`) === "full");
   }, [activeProjectId]);
   useEffect(() => {
-    if (!focus || !projects.some((item) => item.id === focus.projectId)) return;
-    const project = projects.find((item) => item.id === focus.projectId);
-    setActiveProjectId(focus.projectId);
-    setSelectedContexts(project?.context?.resources || []);
-    setExecutions([]);
-    setExecutionFamilies([]);
-    loadExecutions(focus.projectId).then(() => {
-      setSelectedExecution(focus.executionId);
-      setTaskMessage("已从策略工作流生成任务草稿");
-    }).catch(() => setTaskMessage("策略任务读取失败"));
-  }, [focus?.revision, projects.length]);
+    if (!activeProjectId) return;
+    const request = new AbortController();
+    loadExecutions(activeProjectId, true, focus?.executionId, request.signal).then((items) => {
+      if (request.signal.aborted || !focus) return;
+      if (items.some((item) => item.id === focus.executionId)) {
+        setSelectedExecution(focus.executionId);
+        setTaskMessage(focus.panel === "run" ? "" : "已打开方案关联的 Chat");
+      } else {
+        setTaskMessage("此任务不在当前项目中");
+      }
+    }).catch(() => {
+      if (!request.signal.aborted) setTaskMessage(focus ? "方案任务读取失败" : "任务记录读取失败");
+    });
+    return () => request.abort();
+  }, [activeProjectId, focus?.revision]);
   useEffect(() => {
     if (!executions.some((item) => ["queued", "starting", "running", "stopping"].includes(item.status))) return;
     const timer = window.setInterval(() => loadExecutions(activeProjectId, true).catch(() => undefined), 1800);
     return () => window.clearInterval(timer);
-  }, [executions]);
+  }, [executions, selectedExecution]);
   const currentExecution = executions.find((item) => item.id === selectedExecution);
   const taskResources = currentExecution?.status === "draft" ? draftResources : newTaskResources ?? selectedContexts;
   useEffect(() => {
@@ -592,29 +818,41 @@ function LocalWorkspace({
   }, [currentExecution?.id]);
   useEffect(() => {
     if (!currentExecution || currentExecution.status !== "draft") { setExecutionPreflight(null); return; }
+    const controller = new AbortController();
     setExecutionPreflight(null);
-    fetch(`/api/executions/${currentExecution.id}/preflight`)
+    fetch(`/api/executions/${currentExecution.id}/preflight`, { signal: controller.signal })
       .then((response) => response.ok ? response.json() : Promise.reject())
-      .then((payload: ExecutionPreflight) => setExecutionPreflight(payload))
-      .catch(() => setTaskMessage("运行前检查失败"));
+      .then((payload: ExecutionPreflight) => { if (!controller.signal.aborted) setExecutionPreflight(payload); })
+      .catch(() => { if (!controller.signal.aborted) setTaskMessage("运行前检查失败"); });
+    return () => controller.abort();
   }, [currentExecution?.id, currentExecution?.status, detailRevision]);
   useEffect(() => {
-    if (!selectedExecution) { setExecutionEvents([]); setExecutionResult(null); setExecutionLineage([]); setExecutionComparison(null); return; }
-    const loadDetail = () => Promise.all([
-      fetch(`/api/executions/${selectedExecution}/events?tail=1000`).then((response) => response.ok ? response.json() : Promise.reject()),
-      fetch(`/api/executions/${selectedExecution}/result`).then((response) => response.ok ? response.json() : Promise.reject()),
-      fetch(`/api/executions/${selectedExecution}/lineage`).then((response) => response.ok ? response.json() : Promise.reject()),
-      fetch(`/api/executions/${selectedExecution}/comparison`).then((response) => response.ok ? response.json() : Promise.reject()),
+    if (!selectedExecution) { setExecutionLog(undefined); setExecutionResult(null); setExecutionLineage([]); setExecutionComparison(null); return; }
+    const controller = new AbortController();
+    const loadDetail = () => Promise.allSettled([
+      fetch(`/api/executions/${selectedExecution}/events?tail=1000`, { signal: controller.signal }).then((response) => response.ok ? response.json() : Promise.reject()),
+      fetch(`/api/executions/${selectedExecution}/result`, { signal: controller.signal }).then((response) => response.ok ? response.json() : Promise.reject()),
+      fetch(`/api/executions/${selectedExecution}/lineage`, { signal: controller.signal }).then((response) => response.ok ? response.json() : Promise.reject()),
+      fetch(`/api/executions/${selectedExecution}/comparison`, { signal: controller.signal }).then((response) => response.ok ? response.json() : Promise.reject()),
     ]).then(([eventsPayload, resultPayload, lineagePayload, comparisonPayload]) => {
-      setExecutionEvents((eventsPayload as { items: unknown[] }).items);
-      setExecutionResult((resultPayload as { result: ExecutionResultInfo | null }).result);
-      setExecutionLineage((lineagePayload as { items: ExecutionLineageItem[] }).items);
-      setExecutionComparison((comparisonPayload as { comparison: ExecutionComparison | null }).comparison);
-    }).catch(() => undefined);
+      if (controller.signal.aborted) return;
+      const failed = [eventsPayload.status, resultPayload.status].includes("rejected");
+      setExecutionLog({
+        id: selectedExecution,
+        events: eventsPayload.status === "fulfilled" ? eventsPayload.value.items : [],
+        error: failed ? "部分运行记录读取失败" : undefined,
+      });
+      setExecutionResult(resultPayload.status === "fulfilled" ? resultPayload.value.result : null);
+      setExecutionLineage(lineagePayload.status === "fulfilled" ? lineagePayload.value.items : []);
+      setExecutionComparison(comparisonPayload.status === "fulfilled" ? comparisonPayload.value.comparison : null);
+    });
     loadDetail();
-    if (!currentExecution || !["queued", "starting", "running", "stopping"].includes(currentExecution.status)) return;
-    const timer = window.setInterval(loadDetail, 1800);
-    return () => window.clearInterval(timer);
+    const active = currentExecution && ["queued", "starting", "running", "stopping"].includes(currentExecution.status);
+    const timer = active ? window.setInterval(loadDetail, 1800) : undefined;
+    return () => {
+      controller.abort();
+      if (timer !== undefined) window.clearInterval(timer);
+    };
   }, [selectedExecution, currentExecution?.status, detailRevision]);
   const [strategySync, setStrategySync] = useState<{ executionId: string; name: string }>();
   const linkedStrategy = currentExecution?.context?.strategy;
@@ -639,14 +877,38 @@ function LocalWorkspace({
   const [workflowAcceptance, setWorkflowAcceptance] = useState("");
   const [workflowHandoff, setWorkflowHandoff] = useState("");
   const [workflowAiBusy, setWorkflowAiBusy] = useState(false);
+  const [codexModel, setCodexModel] = useState("");
+  const [codexEffort, setCodexEffort] = useState("");
+  const [claudeModel, setClaudeModel] = useState("");
+  const [claudeEffort, setClaudeEffort] = useState("");
+  const [codexModels, setCodexModels] = useState<{ id: string; label: string; default: boolean; efforts: string[]; default_effort?: string }[]>([]);
+  const [codexCatalogFailed, setCodexCatalogFailed] = useState(false);
+  useEffect(() => {
+    if (activeExecutor !== "codex") return;
+    const controller = new AbortController();
+    fetch("/api/executors/codex/models", { signal: controller.signal })
+      .then((response) => response.ok ? response.json() : Promise.reject())
+      .then((payload) => { setCodexModels(payload.items); setCodexCatalogFailed(false); })
+      .catch(() => { if (!controller.signal.aborted) setCodexCatalogFailed(true); });
+    return () => controller.abort();
+  }, [activeExecutor]);
+  const defaultCodexModel = codexModels.find((item) => item.default);
+  const selectedCodexModel = codexModels.find((item) => item.id === codexModel) ?? defaultCodexModel;
+  const codexEfforts = selectedCodexModel?.efforts ?? [];
+
+  const [attachChatContext, setAttachChatContext] = useState(false);
   const [chatRunBusy, setChatRunBusy] = useState(false);
   const [analysisTurns, setAnalysisTurns] = useState<TaskAnalysisTurn[]>([]);
   const [analysisMessage, setAnalysisMessage] = useState("");
+  const [editingTurn, setEditingTurn] = useState<{ index: number; previousInput: string }>();
+  const [chatBranchId, setChatBranchId] = useState<string>();
   const [analysisError, setAnalysisError] = useState("");
   const newChatFailure = useRef<{ id: string; input: string; detail: string } | null>(null);
   const [taskPanel, setTaskPanel] = useState<"chat" | "card" | "run">("chat");
   const chatHistoryRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
+  const chatSolutionPreviewRef = useRef<HTMLDetailsElement>(null);
+  const chatTaskProposalRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const history = chatHistoryRef.current;
     if (history) history.scrollTop = history.scrollHeight;
@@ -656,52 +918,68 @@ function LocalWorkspace({
   const [workflowProposal, setWorkflowProposal] = useState<WorkflowProposal>();
   const [strategyPromptProposal, setStrategyPromptProposal] = useState<StrategyPromptProposal>();
   const [applyingStrategyPrompt, setApplyingStrategyPrompt] = useState(false);
-  const pendingChatCard = useRef<{ id: string; proposal: NonNullable<typeof workflowProposal>; turns: TaskAnalysisTurn[] } | null>(null);
+  const [useCandidate, setUseCandidate] = useState(false);
+  const openSavedCard = useRef<string | undefined>(undefined);
   const canEditTaskCard = !currentExecution || currentExecution.status === "draft";
   const [chatTaskId, setChatTaskId] = useState("");
   const chatTask = executions.find((item) => item.id === chatTaskId);
   const workflowAiRequest = useRef<AbortController | null>(null);
+  const manuallyStoppedChat = useRef<AbortController | null>(null);
   const [metricFile, setMetricFile] = useState("");
   const [metricKey, setMetricKey] = useState("");
   const [metricOperator, setMetricOperator] = useState<">=" | "<=">(">=");
   const [metricThreshold, setMetricThreshold] = useState("");
+  const [monitorId, setMonitorId] = useState("");
+  const [report, setReport] = useState({ query: "health", at: "" });
+  const [monitorRule, setMonitorRule] = useState<TriggerForm>();
+  const monitors = useMonitors();
+  const publishedMonitors = monitors.items.filter((item) => item.status === "published");
+  const reportSelected = publishedMonitors.some((item) => item.id === monitorId && item.kind === "usage");
   const workflowExecutionId = currentExecution?.id;
   const taskChatKey = `vispraxis:task-chat:${activeProjectId || "workspace"}:${workflowExecutionId || "new"}`;
   useEffect(() => {
     const draft = currentExecution?.status === "draft" ? currentExecution : undefined;
     if (draft) {
-      setActiveExecutor(draft.executor_id);
       setPermissionMode(draft.permission_mode);
       setOptimizationMode(draft.context?.optimization?.mode ?? "optimize");
-      if (draft.context?.authorization) setFullAuthorization(draft.context.authorization.mode === "autonomous");
+      if (draft.context?.strategy || draft.context?.authorization) {
+        setFullAuthorization(draft.permission_mode === "workspace_write" && draft.context.authorization?.mode === "autonomous");
+      }
     }
-    const saved = draft?.context?.workflow;
-    const pending = pendingChatCard.current;
-    const continued = pending && pending.id === draft?.id ? pending : undefined;
-    if (continued) pendingChatCard.current = null;
+    const saved = currentExecution?.context?.workflow;
+    const openCard = !!draft && openSavedCard.current === draft.id;
+    if (openCard) openSavedCard.current = undefined;
     const storedChat = readTaskChat(taskChatKey);
-    const turns = continued?.turns ?? storedChat?.turns ?? currentExecution?.context?.analysis_turns ?? [];
-    setTaskPanel(continued ? "card" : "chat");
-    setWorkflowProposal(continued ? undefined : storedChat?.proposal);
-    setStrategyPromptProposal(undefined);
+    const turns = storedChat?.turns ?? currentExecution?.context?.analysis_turns ?? [];
+    const previousExecutor = turns.at(-1)?.executor || currentExecution?.executor_id;
+    if (previousExecutor) setActiveExecutor(previousExecutor);
+    setEditingTurn(undefined);
+    setChatBranchId(storedChat?.branchId);
+    setTaskPanel(openCard ? "card" : focus?.executionId === currentExecution?.id && focus?.panel === "run" ? "run" : "chat");
+    setAttachChatContext(false);
+    setWorkflowProposal(storedChat?.proposal);
+    setStrategyPromptProposal(storedChat?.strategyProposal);
+    setUseCandidate(!!draft?.context?.strategy_candidate);
     setAnalysisTurns(turns.map((turn) => turn.delivery === "pending"
       ? { ...turn, delivery: "failed", error: "此消息的回复未保存，可以编辑重发。" }
       : turn));
-    if (continued) storeTaskChat(taskChatKey, turns);
     const failure = newChatFailure.current;
     const draftFailure = failure?.id === draft?.id ? failure : null;
     if (draftFailure) newChatFailure.current = null;
     setAnalysisMessage(draftFailure?.input ?? "");
     setAnalysisError(draftFailure?.detail ?? "");
-    setReusablePrompt(continued?.proposal.reusablePrompt || draft?.context?.reusable_prompt || "");
-    setWorkflowSteps(continued?.proposal.steps.join("\n") ?? saved?.steps.join("\n") ?? "");
-    setWorkflowAcceptance(continued?.proposal.acceptance ?? saved?.acceptance ?? "");
-    setWorkflowHandoff(continued?.proposal.handoff ?? saved?.handoff ?? "");
+    setReusablePrompt(currentExecution?.context?.reusable_prompt || "");
+    setWorkflowSteps(saved?.steps.join("\n") ?? "");
+    setWorkflowAcceptance(saved?.acceptance ?? "");
+    setWorkflowHandoff(saved?.handoff ?? "");
     setMetricFile(saved?.metric?.file ?? "");
     setMetricKey(saved?.metric?.key ?? "");
     setMetricOperator(saved?.metric?.operator ?? ">=");
     setMetricThreshold(saved?.metric ? String(saved.metric.threshold) : "");
-    setPrompt(continued?.proposal.goal ?? currentExecution?.context?.optimization?.request ?? (draft?.context?.strategy ? "" : draft?.prompt ?? ""));
+    setMonitorId("");
+    const rule = saved?.monitor_trigger;
+    setMonitorRule(rule ? { ...rule, threshold: String(rule.threshold), interval_seconds: String(rule.interval_seconds) } : undefined);
+    setPrompt(currentExecution?.context?.optimization?.request ?? (draft?.context?.strategy ? "" : draft?.prompt ?? ""));
   }, [taskChatKey, newChatRevision]);
   useEffect(() => () => {
     workflowAiRequest.current?.abort();
@@ -712,17 +990,53 @@ function LocalWorkspace({
     setNewTaskResources(null);
     setPermissionMode("read_only");
     setFullAuthorization(false);
-    storeTaskChat(`vispraxis:task-chat:${activeProjectId || "workspace"}:new`, []);
+    storeTaskChat(`vispraxis:task-chat:${activeProjectId || "workspace"}:new`, { turns: [] });
     setNewChatRevision((revision) => revision + 1);
     setTaskMessage("");
   };
-  const analyzeWorkflow = async () => {
-    const input = analysisMessage.trim();
-    const goal = prompt.trim() || workflowProposal?.goal || analysisTurns[0]?.input || input;
-    if (!goal || workflowAiBusy || (!input && analysisTurns.length)) return;
+  const editChatTurn = (index: number) => {
+    const turn = analysisTurns[index];
+    if (!turn || workflowAiBusy || turn.delivery === "pending") return;
+    setEditingTurn({ index, previousInput: editingTurn?.previousInput ?? analysisMessage });
+    setAnalysisMessage(turn.input);
+    setMonitorId(turn.observation?.id || "");
+    setReport({ query: turn.observation?.field || "health", at: turn.observation?.at || "" });
+    chatInputRef.current?.focus();
+  };
+  const analyzeWorkflow = async (organize?: "task" | "solution") => {
+    if (organize && editingTurn) return;
+    const nativeChat = !organize;
+    const model = activeExecutor === "claude" ? claudeModel : activeExecutor === "codex" ? codexModel.trim() : "";
+    const effort = activeExecutor === "claude" ? claudeEffort : activeExecutor === "codex" && codexEfforts.includes(codexEffort) ? codexEffort : "";
+    const requestHint = analysisMessage.trim();
+    const input = organize === "solution"
+      ? `根据当前对话和已有证据，提出更新当前关联方案的建议。${requestHint ? `本轮补充要求：${requestHint}` : ""}`
+      : organize === "task" ? `根据当前对话整理本轮任务卡。${requestHint ? `本轮补充要求：${requestHint}` : ""}` : requestHint;
+    if (!input || !executors.some((executor) => executor.id === activeExecutor && executor.available)) return;
+    const retainedTurns = editingTurn ? analysisTurns.slice(0, editingTurn.index) : analysisTurns;
+    const goal = editingTurn || chatBranchId
+      ? retainedTurns[0]?.input || input || prompt.trim()
+      : prompt.trim() || workflowProposal?.goal || retainedTurns[0]?.input || input;
+    if (!goal || workflowAiBusy || (!input && retainedTurns.length)) return;
     if (!activeProjectId) {
       setAnalysisError("请先选择或导入本地项目。");
       return;
+    }
+    const branchId = editingTurn ? crypto.randomUUID().replaceAll("-", "") : chatBranchId;
+    const keep = (turnIndex?: number) => !editingTurn || (turnIndex != null && turnIndex < editingTurn.index);
+    const chat: StoredTaskChat = {
+      turns: retainedTurns, branchId,
+      proposal: keep(workflowProposal?.turnIndex) ? workflowProposal : undefined,
+      strategyProposal: keep(strategyPromptProposal?.turnIndex) ? strategyPromptProposal : undefined,
+    };
+    const retainedHistory = retainedTurns.filter((turn) => !turn.delivery).slice(-4)
+      .map((turn) => `用户：${turn.input.slice(0, 1200)}\nAI：${turn.reply.slice(0, 1600)}`).join("\n\n");
+    if (editingTurn) {
+      setEditingTurn(undefined);
+      setChatBranchId(branchId);
+      setWorkflowProposal(chat.proposal);
+      setStrategyPromptProposal(chat.strategyProposal);
+      if (!chat.strategyProposal) setUseCandidate(false);
     }
     const previousRun = currentExecution?.parent_execution_id
       ? executions.find((item) => item.id === currentExecution.parent_execution_id)
@@ -730,32 +1044,37 @@ function LocalWorkspace({
     const runEvidence = !canEditTaskCard ? currentExecution : previousRun;
     const conversation = [
       runEvidence
-        ? `关联执行：${runEvidence.status}。已知结果：${(!canEditTaskCard ? executionResult?.final_message : "")?.slice(0, 1800) || runEvidence.error || "未向 Chat 提供执行结论"}`
+        ? `关联执行：${runEvidence.status}。已知结果：${(executionResult?.execution_id === runEvidence.id ? executionResult.final_message : "")?.slice(0, 1800) || runEvidence.error || "未向 Chat 提供执行结论"}`
         : "本轮尚无执行证据。",
+      runEvidence?.context?.metric_result?.detail,
+      ...retainedTurns.filter((turn) => turn.observation).slice(-3).map((turn) => `历史监控读数：${JSON.stringify(turn.observation)}`),
+      executionResult?.execution_id === runEvidence?.id && executionResult?.decision_record
+        ? `执行证据：${JSON.stringify(executionResult.decision_record).slice(0, 1400)}` : "",
       reusablePrompt.trim() ? `现有标准提示词：${reusablePrompt.slice(0, 2200)}` : "",
       workflowSteps.trim() || workflowAcceptance.trim() || workflowHandoff.trim()
         ? `当前任务卡：\n${workflowSteps}\n验收：${workflowAcceptance}\n转人工：${workflowHandoff}`
         : "",
-      ...analysisTurns.filter((turn) => !turn.delivery).slice(-4).flatMap((turn) => [`用户：${turn.input}`, `AI：${turn.reply}`]),
+      retainedHistory,
     ].filter(Boolean).join("\n").slice(0, 8000);
     setAnalysisError("");
     const request = new AbortController();
     workflowAiRequest.current = request;
     const sentInput = input || goal;
     const pending: TaskAnalysisTurn = { input: sentInput, reply: "", delivery: "pending", executor: activeExecutor };
-    const sentTurns = [...analysisTurns, pending];
+    const sentTurns = [...retainedTurns, pending];
     setAnalysisTurns(sentTurns);
     setAnalysisMessage("");
-    storeTaskChat(taskChatKey, sentTurns, workflowProposal);
+    storeTaskChat(taskChatKey, { ...chat, turns: sentTurns });
     setWorkflowAiBusy(true);
     setTaskMessage("");
     const strategy = currentExecution?.context?.strategy;
     const resources = !canEditTaskCard ? currentExecution.context?.resources ?? [] : taskResources;
+    const events: CliChatEvent[] = [];
     let newDraft: ExecutionInfo | undefined;
     let conversationKey = taskChatKey;
     const markFailed = (detail: string) => {
-      const turns = [...analysisTurns, { ...pending, delivery: "failed" as const, error: detail }];
-      storeTaskChat(conversationKey, turns, workflowProposal);
+      const turns = [...retainedTurns, { ...pending, delivery: "failed" as const, error: detail, events: [...events] }];
+      storeTaskChat(conversationKey, { ...chat, turns });
       setAnalysisTurns(turns);
       if (newDraft) newChatFailure.current = { id: newDraft.id, input: sentInput, detail };
     };
@@ -774,15 +1093,42 @@ function LocalWorkspace({
         if (!created.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "新任务创建失败");
         newDraft = payload as ExecutionInfo;
         conversationKey = `vispraxis:task-chat:${activeProjectId}:${newDraft.id}`;
-        storeTaskChat(conversationKey, sentTurns, workflowProposal);
+        storeTaskChat(conversationKey, { ...chat, turns: sentTurns });
+        if (!request.signal.aborted) storeTaskChat(taskChatKey, { turns: [] });
       }
-      const response = await fetch("/api/workflow-drafts/analyze", {
+      const executionId = currentExecution?.id || newDraft?.id;
+      const response = await fetch(nativeChat ? `/api/chat/${activeExecutor}` : "/api/workflow-drafts/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ goal, message: input || goal, conversation, execution_id: currentExecution?.id || newDraft?.id, project_id: activeProjectId || undefined, executor_id: activeExecutor, resource_ids: resources.slice(0, 30).map((item) => item.id), project: activeProject?.name, strategy: (strategy?.path?.join(" / ") || strategy?.name)?.slice(0, 200), resources: resources.slice(0, 30).map((item) => item.name.slice(0, 200)) }),
+        body: JSON.stringify(nativeChat ? {
+          message: input, execution_id: executionId, project_id: activeProjectId,
+          capability_ids: resources.filter((item) => item.kind === "capability").slice(0, 30).map((item) => item.id),
+          monitor_id: monitorId || undefined,
+          monitor_query: reportSelected ? report.query : undefined,
+          monitor_at: reportSelected ? report.at || undefined : undefined,
+          chat_branch_id: branchId, retained_history: retainedHistory || undefined,
+          permission_mode: fullAuthorization ? "workspace_write" : permissionMode,
+          model: model || undefined, reasoning_effort: effort || undefined, attach_context: attachChatContext,
+        } : {
+          intent: organize, goal, message: input || goal, conversation, execution_id: executionId, project_id: activeProjectId,
+          model: model || undefined, reasoning_effort: effort || undefined,
+          chat_branch_id: branchId,
+          executor_id: activeExecutor, stream: true,
+          resource_ids: resources.slice(0, 30).map((item) => item.id),
+          project: activeProject?.name, strategy: (strategy?.path?.join(" / ") || strategy?.name)?.slice(0, 200),
+          resources: resources.slice(0, 30).map((item) => item.name.slice(0, 200)),
+        }),
         signal: request.signal,
       });
-      const payload = await response.json();
+      const payload = await readChatResponse(response, (event) => {
+        if (request.signal.aborted) return;
+        const last = events.at(-1);
+        if (event.kind === "delta" && last?.kind === "delta") last.text = (last.text || "") + event.text;
+        else events.push(event);
+        const turns = [...retainedTurns, { ...pending, events: events.slice(-30) }];
+        setAnalysisTurns(turns);
+        storeTaskChat(conversationKey, { ...chat, turns });
+      });
       if (request.signal.aborted) return;
       if (!response.ok) {
         const detail = typeof payload.detail === "string" ? payload.detail : "AI 分析失败";
@@ -791,31 +1137,46 @@ function LocalWorkspace({
         setTaskMessage("任务分析未完成");
         return;
       }
-      const proposal = Array.isArray(payload.steps) ? { goal, steps: payload.steps, acceptance: payload.acceptance, handoff: payload.handoff, reusablePrompt: typeof payload.reusable_prompt === "string" ? payload.reusable_prompt : "" } : undefined;
+      const proposal = Array.isArray(payload.steps) ? {
+        turnIndex: retainedTurns.length, goal: payload.goal || goal, steps: payload.steps, acceptance: payload.acceptance,
+        handoff: payload.handoff, reusablePrompt: payload.reusable_prompt || "", missing: payload.missing,
+      } : undefined;
       const reply = proposal
         ? [payload.analysis, proposal.steps.map((step: string, index: number) => `${index + 1}. ${step}`).join("\n"), `验收：${proposal.acceptance}`, `转人工：${proposal.handoff}`].filter(Boolean).join("\n\n")
         : payload.analysis;
-      const nextTurns = [...analysisTurns, { input: input || goal, reply, executor: payload.executor_id, resumed: payload.resumed }];
+      const nextTurns = [...retainedTurns, { input: input || goal, reply, executor: payload.executor_id, resumed: payload.resumed, observation: payload.observation, events: events.filter((event) => event.kind !== "delta").slice(-30) }];
       setAnalysisTurns(nextTurns);
-      storeTaskChat(conversationKey, nextTurns, proposal);
-      setWorkflowProposal(proposal);
-      setStrategyPromptProposal(payload.strategy_change);
+      if (proposal) chat.proposal = proposal;
+      if (payload.strategy_change) {
+        chat.strategyProposal = { ...payload.strategy_change, turnIndex: retainedTurns.length };
+        setUseCandidate(false);
+      }
+      storeTaskChat(conversationKey, { ...chat, turns: nextTurns });
+      setWorkflowProposal(chat.proposal);
+      setStrategyPromptProposal(chat.strategyProposal);
+      if (nativeChat) {
+        setAttachChatContext(false);
+        setMonitorId("");
+      }
       setTaskMessage(proposal ? "任务建议已生成，可从对话生成或补充任务卡" : "");
     } catch (error) {
-      if (!request.signal.aborted) {
+      if (manuallyStoppedChat.current === request) {
+        markFailed("本轮 CLI 执行已停止");
+      } else if (!request.signal.aborted) {
         const detail = error instanceof Error ? error.message : "AI 分析请求失败";
         markFailed(detail);
         setAnalysisError(detail);
         setTaskMessage("任务分析未完成");
       }
     } finally {
-      if (newDraft && !request.signal.aborted) {
+      if (newDraft && (!request.signal.aborted || manuallyStoppedChat.current === request)) {
         const created = newDraft;
         setExecutions((items) => items.some((item) => item.id === created.id) ? items : [created, ...items]);
         setSelectedExecution(created.id);
         setNewTaskResources(null);
         void loadExecutions(activeProjectId).catch(() => setTaskMessage("任务列表刷新失败"));
       }
+      if (manuallyStoppedChat.current === request) manuallyStoppedChat.current = null;
       setWorkflowAiBusy(false);
     }
   };
@@ -832,70 +1193,82 @@ function LocalWorkspace({
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "策略修改失败");
+      storeTaskChat(taskChatKey, { turns: analysisTurns, proposal: workflowProposal, branchId: chatBranchId });
       setStrategyPromptProposal(undefined);
-      setTaskMessage(`已更新策略「${payload.name}」的标准提示词，并保存变更记录。`);
+      setUseCandidate(false);
+      if (reusablePrompt === strategyPromptProposal.before) setReusablePrompt(payload.prompt);
+      setTaskMessage(`已发布「${payload.name}」的新版本，下一轮 Chat 将收到更新。`);
     } catch (error) {
       setAnalysisError(error instanceof Error ? error.message : "策略修改失败");
     } finally {
       setApplyingStrategyPrompt(false);
     }
   };
-  const applyWorkflowProposal = async () => {
-    if (!workflowProposal) return;
-    if (!canEditTaskCard && currentExecution) {
-      const response = await fetch(`/api/executions/${currentExecution.id}/duplicate`, { method: "POST" });
-      if (!response.ok) { setAnalysisError("下一版任务卡创建失败"); return; }
-      const draft = await response.json() as ExecutionInfo;
-      pendingChatCard.current = { id: draft.id, proposal: workflowProposal, turns: analysisTurns };
-      await loadExecutions(activeProjectId);
-      setSelectedExecution(draft.id);
-      return;
-    }
-    setPrompt(workflowProposal.goal);
-    if (workflowProposal.reusablePrompt) setReusablePrompt(workflowProposal.reusablePrompt);
-    setWorkflowSteps(workflowProposal.steps.join("\n"));
-    setWorkflowAcceptance(workflowProposal.acceptance);
-    setWorkflowHandoff(workflowProposal.handoff);
-    setWorkflowProposal(undefined);
-    storeTaskChat(taskChatKey, analysisTurns);
-    setTaskPanel("card");
-  };
   const submitDraft = async (
     action: "start" | "save" | "enqueue" = "start",
-    chatRun?: { proposal: WorkflowProposal; draft?: ExecutionInfo; permission: "read_only" | "workspace_write" },
+    proposal?: WorkflowProposal,
+    verifyCandidate = useCandidate,
   ) => {
-    const proposal = chatRun?.proposal;
-    const value = (proposal?.goal || prompt).trim();
+    const value = (proposal?.goal || prompt || (!canEditTaskCard ? currentExecution?.title : "") || "").trim();
     if (!value) return;
+    if (!activeProjectId) { setTaskMessage("请先导入本地项目"); return; }
     const modeLabel = { diagnose: "诊断问题", optimize: "持续优化", extend: "扩展能力", validate: "验证回归" }[optimizationMode];
     const resourceNames = "由 Agent 从数据中心与能力中心按项目业务边界动态检索；禁止为了完成流程强行匹配，未找到时必须明确报告缺失资产";
-    const draft = chatRun?.draft ?? (currentExecution?.status === "draft" ? currentExecution : undefined);
-    const executionPermission = chatRun?.permission ?? (fullAuthorization ? "workspace_write" : permissionMode);
+    const draft = currentExecution?.status === "draft" ? currentExecution : undefined;
+    const executionPermission = fullAuthorization ? "workspace_write" : permissionMode;
     const autonomous = fullAuthorization && executionPermission === "workspace_write";
-    const executionTemplate = (proposal?.reusablePrompt || reusablePrompt).trim();
+    const executionTemplate = (proposal?.reusablePrompt ?? reusablePrompt).trim();
     const metricConfigured = !!(metricFile.trim() || metricKey.trim() || metricThreshold.trim());
     const metric = metricConfigured ? { file: metricFile.trim(), key: metricKey.trim(), operator: metricOperator, threshold: Number(metricThreshold) } : undefined;
     if (metric && (!metric.file || !metric.key || !metricThreshold.trim() || !Number.isFinite(metric.threshold))) {
       setTaskMessage("请填写指标文件、指标字段和数字阈值");
       return;
     }
-    const workflow = { metric, steps: proposal?.steps ?? workflowSteps.split("\n").map((step) => step.trim()).filter(Boolean), acceptance: proposal?.acceptance ?? workflowAcceptance.trim(), handoff: proposal?.handoff ?? workflowHandoff.trim() };
-    const configured = workflow.steps.length || workflow.acceptance || workflow.handoff || metricConfigured;
+    const monitorTrigger = monitorRule ? { ...monitorRule, threshold: Number(monitorRule.threshold), interval_seconds: Number(monitorRule.interval_seconds) } : undefined;
+    if (monitorRule && monitorTrigger) {
+      if (!publishedMonitors.some((item) => item.id === monitorRule.monitor_id && item.version === monitorRule.version)) {
+        setTaskMessage("请重新选择有效的监控服务");
+        return;
+      }
+      if (!monitorRule.threshold.trim() || !Number.isFinite(monitorTrigger.threshold) || !Number.isInteger(monitorTrigger.interval_seconds)
+        || monitorTrigger.interval_seconds < 5 || monitorTrigger.interval_seconds > 86400) {
+        setTaskMessage("请填写数字阈值和 5 至 86400 秒的检查间隔");
+        return;
+      }
+    }
+    const workflow = { metric, monitor_trigger: monitorTrigger, steps: proposal?.steps ?? workflowSteps.split("\n").map((step) => step.trim()).filter(Boolean), acceptance: proposal?.acceptance ?? workflowAcceptance.trim(), handoff: proposal?.handoff ?? workflowHandoff.trim() };
+    const configured = workflow.steps.length || workflow.acceptance || workflow.handoff || metricConfigured || monitorTrigger;
     const workflowPrompt = configured ? `\n\n【本轮流程配置】\n步骤：\n${workflow.steps.map((step, index) => `${index + 1}. ${step}`).join("\n")}\n验收条件：${workflow.acceptance}\n转人工条件：${workflow.handoff}\n触发转人工条件时停止后续变更，并记录证据和待决事项。` : "";
-    if ((configured || action === "enqueue") && (!workflow.steps.length || !workflow.acceptance || !workflow.handoff)) {
+    if ((configured || action === "enqueue") && (!workflow.steps.length || !workflow.acceptance || !workflow.handoff) && !(action === "save" && monitorTrigger)) {
       setTaskMessage("请填写执行步骤、验收条件和转人工条件");
       return;
     }
-    const strategyBase = draft?.context?.strategy ? `\n\n【既有策略基础】\n${draft.context.strategy.prompt || draft.prompt}\n\n策略只提供已验证的基础流程；本轮必须以用户刚输入的具体任务为准，不得把策略本身当成待执行任务。` : "";
+    const candidate = verifyCandidate ? strategyPromptProposal ?? draft?.context?.strategy_candidate : undefined;
+    let reference = linkedStrategy;
+    if (reference) {
+      const response = await fetch(`/api/strategies/${reference.id}/execution-reference?project_id=${encodeURIComponent(activeProjectId)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: candidate ? JSON.stringify({ ...candidate, execution_id: currentExecution?.id }) : undefined,
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        setTaskMessage(typeof payload.detail === "string" ? payload.detail : "无法读取方案版本");
+        return;
+      }
+      reference = payload;
+    }
+    const strategyBase = reference ? `\n\n【${candidate ? "待验证方案候选" : "关联方案"}】\n${reference.prompt}\n\n以本轮具体任务为准。` : "";
     const autonomyContract = autonomous ? "\n7. 自治授权：可在项目范围内直接修改或新增代码、参数、策略、脚本与工具集，并在验证有效后自动沉淀；不得越出当前项目和本地资产范围。" : "";
     const compiledPrompt = `${value.split("\n")[0]}\n\n【VisPraxis 优化执行契约 v1】\n任务类型：${modeLabel}\n用户本轮具体任务：${value}\n项目：${activeProject?.name || "当前项目"}\n可用上下文：${resourceNames}${strategyBase}\n\n必须按以下闭环推进：\n1. 现状与证据：读取项目代码、已有资源和历史结果，说明问题在哪里；不要先假设解决方案。\n2. 方案与取舍：给出优先方案、备选方案、适用条件和失败边界。\n3. 落地动作：在权限范围内完成分析、参数调整、代码修改或新增模块；无法执行时给出可直接执行的步骤。\n4. 验证：使用对应数据或测试验证，记录基线、变化、失败样本与未覆盖范围。\n5. 结论：明确本轮是否有效，产出文件或配置在哪里，是否值得设为新基准。\n6. 下一轮：提出最小且明确的后续动作，并说明是否需要更新项目策略、数据或工具。${autonomyContract}\n\n最终输出必须包含：问题、证据、方案、动作、验证、结论、产出、下一轮建议、策略变化建议。${workflowPrompt}${executionTemplate ? `\n\n【可复用执行模板】\n${executionTemplate}` : ""}`;
     const context = {
-      ...draft?.context,
-      analysis_turns: analysisTurns.filter((turn) => !turn.delivery).slice(-8).map((turn) => ({ executor: turn.executor, resumed: turn.resumed, input: turn.input.slice(0, 1200), reply: turn.reply.slice(0, 1800) })),
+      ...currentExecution?.context,
+      dispatch_snapshot: undefined, metric_result: undefined, candidate_result: undefined, monitor_check: undefined,
+      strategy_candidate: candidate,
+      analysis_turns: analysisTurns.filter((turn) => !turn.delivery).slice(-8).map((turn) => ({ executor: turn.executor, resumed: turn.resumed, observation: turn.observation, input: turn.input.slice(0, 1200), reply: turn.reply.slice(0, 1800) })),
       reusable_prompt: executionTemplate || undefined,
-      strategy: draft?.context?.strategy ? { ...draft.context.strategy, prompt: draft.context.strategy.prompt || draft.prompt } : undefined,
-      resources: chatRun?.draft?.id && chatRun.draft.id !== currentExecution?.id ? chatRun.draft.context?.resources ?? [] : taskResources,
-      trigger: { source: draft?.context?.strategy ? "strategy_chat" : "manual_chat", label: draft?.context?.strategy ? "从策略进入 Chat" : "人工从 Chat 发起" },
+      strategy: reference,
+      resources: canEditTaskCard ? taskResources : currentExecution?.context?.resources ?? [],
+      trigger: { source: reference ? "strategy_chat" : "manual_chat", label: reference ? "从方案进入 Chat" : "人工从 Chat 发起" },
       optimization: { mode: optimizationMode, request: value, contract_version: 1 },
       workflow: configured ? workflow : undefined,
       authorization: { mode: autonomous ? "autonomous" : "supervised", allow_strategy_updates: autonomous, allow_capability_generation: autonomous },
@@ -903,7 +1276,7 @@ function LocalWorkspace({
     const response = await fetch(draft ? `/api/executions/${draft.id}/draft` : "/api/executions", {
       method: draft ? "PUT" : "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: compiledPrompt, executor_id: activeExecutor, permission_mode: executionPermission, project_id: activeProjectId || null, context }),
+      body: JSON.stringify({ prompt: compiledPrompt, executor_id: activeExecutor, permission_mode: executionPermission, project_id: activeProjectId, parent_execution_id: draft ? undefined : currentExecution?.id, context }),
     });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
@@ -911,7 +1284,22 @@ function LocalWorkspace({
       return;
     }
     const created = await response.json() as ExecutionInfo;
-    storeTaskChat(`vispraxis:task-chat:${activeProjectId || "workspace"}:${created.id}`, analysisTurns, chatRun ? undefined : workflowProposal);
+    const savedChat = { turns: analysisTurns, proposal: proposal ? undefined : workflowProposal, strategyProposal: strategyPromptProposal, branchId: chatBranchId };
+    storeTaskChat(`vispraxis:task-chat:${activeProjectId || "workspace"}:${created.id}`, savedChat);
+    if (proposal) {
+      setWorkflowProposal(undefined);
+      setPrompt(proposal.goal);
+      setReusablePrompt(proposal.reusablePrompt);
+      setWorkflowSteps(proposal.steps.join("\n"));
+      setWorkflowAcceptance(proposal.acceptance);
+      setWorkflowHandoff(proposal.handoff);
+    }
+    if (action === "save" && (proposal || verifyCandidate)) {
+      openSavedCard.current = created.id === currentExecution?.id ? undefined : created.id;
+      setTaskPanel("card");
+    }
+    setExecutions((items) => [created, ...items.filter((item) => item.id !== created.id)]);
+    setDetailRevision((revision) => revision + 1);
     setSelectedExecution(created.id);
     setNewTaskResources(null);
     if (action === "save") {
@@ -922,39 +1310,40 @@ function LocalWorkspace({
     setPrompt("");
     const started = await fetch(`/api/executions/${created.id}/${action}`, { method: "POST" });
     if (!started.ok) { const payload = await started.json().catch(() => ({})); setTaskMessage(payload.detail || "优化任务启动失败"); await loadExecutions(); return; }
+    if (monitorTrigger) setTaskPanel("run");
     setTaskMessage(action === "enqueue" ? "任务已加入值班队列" : "任务已提交给 Agent 执行");
     await loadExecutions();
   };
-  const startFromChat = async () => {
+  const saveCard = async (action: "start" | "save" | "enqueue", card?: WorkflowProposal, verifyCandidate = useCandidate) => {
     const permission = fullAuthorization ? "workspace_write" : permissionMode;
-    if (!workflowProposal || chatRunBusy || workflowAiBusy) return;
-    if (permission === "workspace_write" && !window.confirm(
+    if (chatRunBusy || workflowAiBusy || applyingStrategyPrompt) return;
+    if (card && action === "start" && !fullAuthorization && permission === "workspace_write" && !window.confirm(
       `允许 ${activeExecutor} 在「${activeProject?.name || "当前项目"}」工作区内按这条任务建议修改文件？`,
     )) return;
     setChatRunBusy(true);
     try {
-      let draft = currentExecution?.status === "draft" ? currentExecution : undefined;
-      if (currentExecution && !draft) {
-        const response = await fetch(`/api/executions/${currentExecution.id}/duplicate`, { method: "POST" });
-        if (!response.ok) throw new Error("无法创建下一版任务");
-        draft = await response.json() as ExecutionInfo;
-      }
-      await submitDraft("start", { proposal: workflowProposal, draft, permission });
+      await submitDraft(action, card, verifyCandidate);
     } catch (error) {
-      setTaskMessage(error instanceof Error ? error.message : "任务执行请求失败");
+      setTaskMessage(error instanceof Error ? error.message : "任务卡保存失败");
     } finally {
       setChatRunBusy(false);
     }
   };
   const openContextPicker = async (kind: "data" | "capability", target: "project" | "draft" = "project") => {
     setContextPicker(`${target}-${kind}`); setContextSearch("");
+    setCapabilityPage(0);
     setContextOptions([]);
+    if (kind === "capability") {
+      setContextLoading(false);
+      capabilityPickerSearch.refresh();
+      return;
+    }
     setContextLoading(true);
     try {
       const response = await fetch("/api/task-context/options");
       if (!response.ok) { setTaskMessage("资源上下文读取失败"); return; }
-      const payload = await response.json() as { sources: ContextOption[]; datasets: ContextOption[]; capabilities: ContextOption[] };
-      setContextOptions([...payload.datasets, ...payload.sources, ...payload.capabilities]);
+      const payload = await response.json() as { sources: ContextOption[]; datasets: ContextOption[] };
+      setContextOptions([...payload.datasets, ...payload.sources]);
     } finally {
       setContextLoading(false);
     }
@@ -974,7 +1363,7 @@ function LocalWorkspace({
     const response = await fetch(`/api/projects/${activeProjectId}/context`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ context: { resources: next } }) });
     if (!response.ok) { setTaskMessage("项目资源保存失败"); return; }
     const updated = await response.json() as ProjectInfo;
-    setProjects((items) => items.map((item) => item.id === updated.id ? updated : item));
+    onSaveProject(updated, false);
     setTaskMessage("项目默认资源已保存");
   };
   const browseProjectDirectory = async (path?: string) => {
@@ -993,14 +1382,26 @@ function LocalWorkspace({
     const payload = await response.json();
     if (!response.ok) { setTaskMessage(payload.detail || "项目添加失败"); return; }
     const project = payload as ProjectInfo;
-    setProjects((items) => [...items.filter((item) => item.id !== project.id), project]);
-    setActiveProjectId(project.id); setSelectedContexts(project.context?.resources || []); setExecutions([]); setExecutionFamilies([]); setSelectedExecution(undefined); setProjectPicker(false); setProjectName("");
-    await loadExecutions(project.id);
+    onSaveProject(project, true);
+    setProjectPicker(false);
+    setProjectName("");
   };
-  const switchProject = async (projectId: string) => {
-    const project = projects.find((item) => item.id === projectId);
-    setActiveProjectId(projectId); setSelectedContexts(project?.context?.resources || []); setSelectedExecution(undefined); setExecutions([]); setExecutionFamilies([]);
-    await loadExecutions(projectId);
+  const removeCurrentProject = async () => {
+    if (!activeProject || removingProject || workflowAiBusy) return;
+    if (!window.confirm(`移除本地项目「${activeProject.name}」？VisPraxis 中属于该项目的方案、Chat 任务和执行日志会删除，磁盘上的项目文件会保留。`)) return;
+    setRemovingProject(true);
+    try {
+      const response = await fetch(`/api/projects/${activeProject.id}`, { method: "DELETE" });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(typeof payload.detail === "string" ? payload.detail : "项目移除失败");
+      }
+      onRemoveProject(activeProject);
+    } catch (error) {
+      setTaskMessage(error instanceof Error ? error.message : "项目移除失败");
+    } finally {
+      setRemovingProject(false);
+    }
   };
   const changeExecution = async (execution: ExecutionInfo, action: "start" | "cancel") => {
     setTaskMessage(action === "start" ? "正在启动执行器..." : "正在停止任务...");
@@ -1036,26 +1437,32 @@ function LocalWorkspace({
     if (!response.ok) throw new Error(payload.detail || "策略记忆更新失败");
     setTaskMessage(`已沉淀到策略：${execution.context?.strategy?.name}`);
   };
-  async function acceptStrategySuggestion(execution: ExecutionInfo) {
+  async function acceptStrategySuggestion(execution: ExecutionInfo, placement?: { target: string; name: string }) {
     if (execution.context?.strategy?.id) {
       await learnStrategy(execution);
       setStrategySync({ executionId: execution.id, name: execution.context.strategy.name });
       setDismissedStrategySuggestions((items) => new Set(items).add(execution.id));
       return;
     }
-    const strategyResponse = await fetch(`/api/strategies?project_id=${encodeURIComponent(execution.project_id || activeProjectId)}`);
-    const strategyPayload = await strategyResponse.json().catch(() => ({ items: [] })) as { items?: StrategyInfo[] };
-    const existing = strategyPayload.items || [];
+    if (!placement) {
+      const response = await fetch(`/api/strategies?project_id=${encodeURIComponent(execution.project_id || activeProjectId)}`);
+      const payload = await response.json().catch(() => ({})) as { items?: StrategyInfo[]; detail?: string };
+      if (!response.ok) throw new Error(payload.detail || "无法读取项目业务分组");
+      setSolutionPlacementError("");
+      setSolutionPlacement({ parents: (payload.items || []).filter((item) => item.strategy_kind === "main"), target: "", name: "" });
+      return;
+    }
     const request = execution.context?.optimization?.request || execution.title;
-    const identifiers = request.match(/[A-Za-z][A-Za-z0-9_]{3,}/g) || [];
-    const main = existing.find((item) => item.strategy_kind === "main" && request.toLowerCase().includes(item.name.toLowerCase()));
-    const candidate = [...identifiers].reverse().find((item) => item.includes("_") && item.toLowerCase() !== main?.name.toLowerCase()) || identifiers[0] || `strategy-${new Date().toISOString().slice(0, 10)}`;
+    const candidate = placement.name.trim();
+    const main = solutionPlacement?.parents.find((item) => item.id === placement.target);
+    if (!candidate || (placement.target !== "new-main" && !main)) throw new Error("请先确认所属业务分组和方案名称");
     const record = executionResult?.decision_record;
     const template = execution.context?.reusable_prompt?.trim();
     const promptText = `${template ? `${template}\n\n【已验证的执行记录】\n` : ""}任务范围：${request}\n已验证动作：${record?.action || "参考本次 Chat 执行记录"}\n验证方法：${record?.validation || "按本次任务的测试与数据进行回归"}\n当前结论：${record?.conclusion || executionResult?.final_message || "保留本次执行结论"}\n再次执行时先读取最新数据与项目现状，再复用有效方法，不得无依据重复失败动作。`;
     const createResponse = await fetch("/api/strategies", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project_id: execution.project_id || activeProjectId, name: candidate, summary: `由 Chat 任务“${executionDisplayTitle(execution.title, execution)}”沉淀`, prompt: promptText, executor_id: execution.executor_id, permission_mode: execution.permission_mode, context: { resources: execution.context?.resources || [], workflow: execution.context?.workflow, reusable_prompt: template }, source_execution_id: execution.id, strategy_kind: main ? "child" : "main", parent_strategy_id: main?.id || null, method_summary: record?.action || "按任务证据持续优化", outputs: executionResult?.changed_by_execution || [] }) });
     const payload = await createResponse.json().catch(() => ({}));
     if (!createResponse.ok) throw new Error(payload.detail || "策略生成失败");
+    setSolutionPlacement(undefined);
     setDismissedStrategySuggestions((items) => new Set(items).add(execution.id));
     setStrategySync({ executionId: execution.id, name: payload.name || candidate });
     setTaskMessage(`已生成${main ? ` ${main.name} 下的` : ""}策略：${candidate}`);
@@ -1133,10 +1540,13 @@ function LocalWorkspace({
     return (taskFilter === "all" || category === taskFilter)
       && (!query || `${family.title} ${family.executor_id}`.toLowerCase().includes(query));
   }).map(({ family }) => family);
-  const pickerIsCapability = contextPicker?.endsWith("capability") ?? false;
   const pickerSelectedContexts = contextPicker?.startsWith("draft-") ? taskResources : selectedContexts;
-  const visibleContextOptions = contextOptions.filter((option) => (pickerIsCapability ? option.kind === "capability" : option.kind !== "capability") && (!contextSearch || `${option.name} ${option.summary} ${option.type || ""}`.toLowerCase().includes(contextSearch.toLowerCase())));
-  const activeProject = projects.find((item) => item.id === activeProjectId);
+  const pickerLoading = pickerIsCapability ? capabilityPickerSearch.loading : contextLoading;
+  const visibleContextOptions: ContextOption[] = pickerIsCapability
+    ? (capabilityPickerSearch.result?.items || []).map(({ id, name, summary, type, invocation, runtime, entrypoints, source_location }) => ({
+        id, name, summary, type, invocation, runtime, entrypoints, source_location, kind: "capability",
+      }))
+    : contextOptions.filter((option) => !contextSearch.trim() || `${option.name} ${option.summary} ${option.type || ""}`.toLowerCase().includes(contextSearch.trim().toLowerCase()));
   const optimizationModes = [
     { id: "diagnose" as const, label: "诊断", description: "先找到真实原因，不急于修改" },
     { id: "optimize" as const, label: "优化", description: "基于现状迭代并验证效果" },
@@ -1144,25 +1554,61 @@ function LocalWorkspace({
     { id: "validate" as const, label: "验证", description: "复测已有方案并决定是否升级" },
   ];
   const detailResources = canEditTaskCard ? taskResources : currentExecution?.context?.resources ?? [];
+  const cardValues: WorkflowProposal = {
+    goal: prompt || (!canEditTaskCard ? currentExecution?.title || "" : ""),
+    steps: workflowSteps.split("\n").map((step) => step.trim()).filter(Boolean),
+    acceptance: workflowAcceptance, handoff: workflowHandoff, reusablePrompt,
+  };
+  const candidateResult = currentExecution?.context?.candidate_result;
+  const candidate = strategyPromptProposal ?? currentExecution?.context?.strategy_candidate;
+  const publishedCandidate = candidateResult?.published && currentExecution?.context?.strategy_candidate;
+  const pendingSolution = publishedCandidate && publishedCandidate.version === strategyPromptProposal?.version
+    && publishedCandidate.prompt === strategyPromptProposal?.prompt ? undefined : strategyPromptProposal;
   const detailGoal = canEditTaskCard ? workflowProposal?.goal || prompt.trim() || analysisTurns[0]?.input
     : currentExecution?.context?.optimization?.request || currentExecution?.title;
-  const detailPermission = canEditTaskCard ? (fullAuthorization ? "全权授权" : permissionMode === "workspace_write" ? "允许修改" : "只读分析")
-    : currentExecution?.context?.authorization?.mode === "autonomous" ? "全权授权"
+  const chatPermission = fullAuthorization ? "全权授权" : permissionMode === "workspace_write" ? "允许修改" : "只读分析";
+  const taskPermission = currentExecution?.context?.authorization?.mode === "autonomous" ? "全权授权"
     : currentExecution?.permission_mode === "workspace_write" ? "允许修改" : "只读分析";
-  const detailStatus = {
-    draft: "草稿", queued: "排队中", starting: "启动中", running: "运行中", stopping: "正在停止",
-    completed: "已完成", failed: "执行失败", cancelled: "已取消", interrupted: "已中断",
-  } as const;
   const executionIsActive = !!currentExecution && ["queued", "starting", "running", "stopping"].includes(currentExecution.status);
-  const finalEventText = executionResult?.final_message?.trim() || "";
-  const keyExecutionEvents = executionEvents.filter((event) => {
-    const text = executionEventText(event).trim();
-    return executionEventIsKey(event) && !!text && !text.startsWith("::browser-complete") && text !== finalEventText;
-  });
-  const technicalExecutionEvents = executionEvents.filter((event) => {
-    const text = executionEventText(event).trim();
-    return !!text && !keyExecutionEvents.includes(event) && text !== finalEventText;
-  });
+  const latestChatTurn = analysisTurns.at(-1);
+  const chatExecutorId = latestChatTurn ? latestChatTurn.executor : activeExecutor;
+  const chatExecutorName = executors.find((item) => item.id === chatExecutorId)?.name
+    ?? (chatExecutorId === "codex" ? "Codex CLI" : chatExecutorId || "AI");
+  const chatStatus = editingTurn ? "正在编辑"
+    : latestChatTurn?.delivery === "pending" ? "正在执行"
+    : latestChatTurn?.delivery === "failed" ? "回复未完成"
+    : latestChatTurn ? "已回复" : activeProject ? "等待发送" : "未选择项目";
+  const chatState = editingTurn ? "idle" : latestChatTurn?.delivery ?? (latestChatTurn ? "replied" : "idle");
+  const solutionName = linkedStrategy ? linkedStrategy.path?.join(" / ") || linkedStrategy.name : syncedStrategyName;
+  const runResult = executionResult?.execution_id === currentExecution?.id ? executionResult : null;
+  const metricResult = currentExecution?.context?.metric_result;
+  const runTrigger = currentExecution?.context?.workflow?.monitor_trigger;
+  const monitorCheck = currentExecution?.context?.monitor_check;
+  const dispatchSnapshot = currentExecution?.context?.dispatch_snapshot;
+  const needsHandoff = currentExecution?.handoff_reason;
+  const runIssue = !needsHandoff && currentExecution?.decision_status !== "rejected"
+    && currentExecution?.decision_status !== "accepted" && currentExecution?.error;
+  const blockedPreflight = currentExecution?.status === "draft" && executionPreflight?.execution_id === currentExecution.id
+    && !executionPreflight.ready ? executionPreflight : null;
+  const showChatSuggestions = taskPanel === "chat" && !editingTurn && !workflowAiBusy;
+  const chatFailure = showChatSuggestions && latestChatTurn?.delivery === "failed" ? latestChatTurn : null;
+  const hasChatSuggestion = showChatSuggestions && (pendingSolution || workflowProposal);
+  const canSuggestSolution = currentExecution?.status === "completed" && !!runResult && !syncedStrategyName && !candidateResult?.published
+    && (!dispatchSnapshot || !!currentExecution.is_baseline) && !needsHandoff && !dismissedStrategySuggestions.has(currentExecution.id);
+  const showSolutionFollowUp = taskPanel !== "run" && canSuggestSolution && metricResult?.passed;
+  const versionHistory = executionLineage.some((item) => item.is_current && item.id === currentExecution?.id) ? executionLineage : [];
+  const previousVersion = executionComparison?.current_id === currentExecution?.id ? executionComparison : null;
+  const runLog = executionLog?.id === currentExecution?.id ? executionLog : undefined;
+  const runPreflight = executionPreflight?.execution_id === currentExecution?.id ? executionPreflight : null;
+  const runConclusion = runResult?.final_message?.trim() || runResult?.decision_record?.conclusion || "";
+  const runDuration = currentExecution?.started_at && currentExecution.finished_at
+    ? (Date.parse(currentExecution.finished_at) - Date.parse(currentExecution.started_at)) / 1000 : null;
+  const runVersion = versionHistory.findIndex((item) => item.is_current) + 1;
+  const runNeedsRetry = currentExecution && ["failed", "cancelled", "interrupted"].includes(currentExecution.status);
+  const selectTask = (id: string) => {
+    if (id !== selectedExecution) setTaskMessage("");
+    setSelectedExecution(id);
+  };
   const resizePane = (event: React.PointerEvent<HTMLDivElement>, side: "left" | "right") => {
     event.preventDefault();
     const startX = event.clientX;
@@ -1179,15 +1625,25 @@ function LocalWorkspace({
     <div className="agent-workspace" style={{ "--left-pane": `${leftPaneWidth}px`, "--right-pane": `${rightPaneWidth}px` } as React.CSSProperties}>
       <aside className="agent-rail">
         <div className="agent-brand"><span><b>视抉 <em>工作台</em></b><small>VisPraxis Workspace</small></span></div>
-        <header><span><FolderTree size={18} /></span><div><b>本地项目</b><small>添加或切换项目</small></div><button title="添加本地项目" aria-label="添加本地项目" onClick={() => { setProjectPicker(true); browseProjectDirectory(); }}><Plus size={15} /></button></header>
-        <div className="project-switch"><FolderTree size={13} /><span>当前项目</span><select value={activeProjectId} onChange={(event) => switchProject(event.target.value)}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select><small>{activeProject?.git_branch || "本地目录"} · {executionFamilies.length} 个任务</small></div>
+        <header><span><FolderTree size={18} /></span><div><b>本地项目</b><small>导入、切换或移除项目</small></div><button title="添加本地项目" aria-label="添加本地项目" disabled={removingProject} onClick={() => { setProjectPicker(true); browseProjectDirectory(); }}><Plus size={15} /></button></header>
+        <div className="project-switch">
+          <FolderTree size={13} /><span>当前项目</span>
+          <select aria-label="当前项目" title={activeProject?.path} value={activeProjectId} disabled={!activeProject || removingProject} onChange={(event) => onSelectProject(event.target.value)}>
+            {!activeProject && <option value="">{projectStatus === "loading" ? "正在读取项目" : projectStatus === "error" ? "项目读取失败" : "尚未导入项目"}</option>}
+            {projects.map((project) => <option value={project.id} key={project.id} title={project.path}>{project.name}</option>)}
+          </select>
+          {activeProject && <>
+            <small title={activeProject.path}>{activeProject.git_branch || "本地目录"} · {executionFamilies.length} 个任务</small>
+            <button type="button" className="btn project-remove" disabled={removingProject || workflowAiBusy} aria-label="移除当前项目" title="移除当前项目" onClick={removeCurrentProject}><Trash2 size={13} /></button>
+          </>}
+        </div>
         <div className="project-resource-summary"><button onClick={openData}><Database size={12} /><span><b>数据资产</b><small>AI 按需匹配</small></span></button><button onClick={openCapabilities}><Boxes size={12} /><span><b>能力资产</b><small>Agent 按需调用</small></span></button></div>
         <div className="task-browser-tools">
           <label><Search size={13} /><input value={taskQuery} onChange={(event) => setTaskQuery(event.target.value)} placeholder="检索任务" />{taskQuery && <button title="清空检索" onClick={() => setTaskQuery("")}><X size={11} /></button>}</label>
           <div>{taskFilterMeta.map((item) => <button className={taskFilter === item.id ? "active" : ""} onClick={() => setTaskFilter(item.id)} key={item.id}>{item.label}<em>{item.id === "all" ? executionFamilies.length : taskStatuses.filter((task) => task.category === item.id).length}</em></button>)}</div>
         </div>
-        <button className={`task-session ${!currentExecution ? "active" : ""}`} onClick={beginNewChat}><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
-        <div className="task-session-list">{visibleExecutionFamilies.map((family) => { const latest = executionById.get(family.latest_id); const active = !!selectedExecution && family.version_ids.includes(selectedExecution); const conciseTitle = executionDisplayTitle(family.title, latest); const isRenaming = renamingFamilyId === family.id; return <div className={`task-session ${active ? "active" : ""}`} key={family.id}><button onClick={() => setSelectedExecution(family.latest_id)}><i className={family.latest_status} /><span>{isRenaming ? <input className="task-rename-input" autoFocus value={renameValue} maxLength={80} onClick={(event) => event.stopPropagation()} onChange={(event) => setRenameValue(event.target.value)} onKeyDown={(event) => { event.stopPropagation(); if (event.key === "Enter" && latest) renameExecution(latest); if (event.key === "Escape") setRenamingFamilyId(""); }} /> : <b title={family.title}>{conciseTitle}</b>}<small>{family.executor_id} · {family.version_count} 个版本 · {latest?.handoff_reason ? "待人工" : latest?.context?.metric_result?.passed ? "已验收" : family.latest_status === "queued" ? "排队中" : family.baseline_version ? `基准 V${family.baseline_version}` : family.latest_status}</small></span></button>{latest && isRenaming ? <button className="task-edit active" title="保存名称" onClick={() => renameExecution(latest)}><Check size={11} /></button> : latest && <button className="task-edit" title="重命名任务" onClick={() => { setRenamingFamilyId(family.id); setRenameValue(conciseTitle); }}><Pencil size={11} /></button>}{latest && ["queued", "starting", "running"].includes(latest.status) && <button className="task-run stop" title="停止任务" onClick={() => changeExecution(latest, "cancel")}><X size={12} /></button>}{latest && !["queued", "starting", "running", "stopping"].includes(latest.status) && <button className="task-delete" title={latest.status === "draft" ? "删除草稿任务" : "删除任务记录"} onClick={() => deleteExecution(latest)}><Trash2 size={11} /></button>}</div>; })}{executionFamilies.length > 0 && visibleExecutionFamilies.length === 0 && <div className="task-browser-empty"><Search size={16} /><b>没有匹配任务</b><small>调整检索词或状态筛选</small></div>}</div>
+        <button className={`task-session ${!currentExecution ? "active" : ""}`} disabled={!activeProject || removingProject} onClick={beginNewChat}><i /><span><b>新任务</b><small>尚未开始执行</small></span></button>
+        <div className="task-session-list">{visibleExecutionFamilies.map((family) => { const latest = executionById.get(family.latest_id); const active = !!selectedExecution && family.version_ids.includes(selectedExecution); const conciseTitle = executionDisplayTitle(family.title, latest); const isRenaming = renamingFamilyId === family.id; return <div className={`task-session ${active ? "active" : ""}`} key={family.id}><button onClick={() => selectTask(family.latest_id)}><i className={family.latest_status} /><span>{isRenaming ? <input className="task-rename-input" autoFocus value={renameValue} maxLength={80} onClick={(event) => event.stopPropagation()} onChange={(event) => setRenameValue(event.target.value)} onKeyDown={(event) => { event.stopPropagation(); if (event.key === "Enter" && latest) renameExecution(latest); if (event.key === "Escape") setRenamingFamilyId(""); }} /> : <b title={family.title}>{conciseTitle}</b>}<small>{family.executor_id} · {family.version_count} 个版本 · {latest?.handoff_reason ? "待人工" : latest?.context?.metric_result?.passed ? "已验收" : family.baseline_version ? `基准 V${family.baseline_version}` : executionStatusLabels[family.latest_status]}</small></span></button>{latest && isRenaming ? <button className="task-edit active" title="保存名称" onClick={() => renameExecution(latest)}><Check size={11} /></button> : latest && <button className="task-edit" title="重命名任务" onClick={() => { setRenamingFamilyId(family.id); setRenameValue(conciseTitle); }}><Pencil size={11} /></button>}{latest && ["queued", "starting", "running"].includes(latest.status) && <button className="task-run stop" title="停止任务" onClick={() => changeExecution(latest, "cancel")}><X size={12} /></button>}{latest && !["queued", "starting", "running", "stopping"].includes(latest.status) && <button className="task-delete" title={latest.status === "draft" ? "删除草稿任务" : "删除任务记录"} onClick={() => deleteExecution(latest)}><Trash2 size={11} /></button>}</div>; })}{executionFamilies.length > 0 && visibleExecutionFamilies.length === 0 && <div className="task-browser-empty"><Search size={16} /><b>没有匹配任务</b><small>调整检索词或状态筛选</small></div>}</div>
         <footer><span><HardDrive size={13} />所有记录仅保存在本机</span></footer>
       </aside>
 
@@ -1195,9 +1651,16 @@ function LocalWorkspace({
 
       <section data-panel={taskPanel} className={`agent-chat ${!currentExecution ? "empty" : currentExecution.status === "draft" ? "editing-draft" : ""}`}>
         <header>
-          <div><span><Terminal size={17} /></span><div><b title={currentExecution?.title || "新任务"}>{currentExecution ? executionDisplayTitle(currentExecution.title, currentExecution) : "新任务"}</b><small title={activeProject?.path || ""}>{currentExecution ? `${activeProject?.name || "本地项目"} · ${currentExecution.status}` : activeProject ? `基于 ${activeProject.name} 创建任务` : "先选择本地项目，再描述任务"}</small></div></div>
+          <div><span><Terminal size={17} /></span><div><b title={currentExecution?.title || "新任务"}>{currentExecution ? executionDisplayTitle(currentExecution.title, currentExecution) : "新任务"}</b><small title={activeProject?.path || ""}>{currentExecution ? `${activeProject?.name || "本地项目"} · ${executionStatusLabels[currentExecution.status]}` : activeProject ? `基于 ${activeProject.name} 创建任务` : "先选择本地项目，再描述任务"}</small></div></div>
           <div className="executor-switch">
-            {executors.map((executor) => <button className={activeExecutor === executor.id ? "active" : ""} disabled={!executor.available} onClick={() => setActiveExecutor(executor.id)} key={executor.id}><i className={executor.available ? "online" : ""} />{executor.name}</button>)}
+            {executors.map((executor) => (
+              <button key={executor.id} className={activeExecutor === executor.id ? "active" : ""}
+                disabled={!executor.available || workflowAiBusy}
+                title={!executor.available ? `未检测到 ${executor.name}，将自动重新检测` : workflowAiBusy ? "本轮对话正在执行，结束后可切换" : executor.description}
+                onClick={() => setActiveExecutor(executor.id)}>
+                <i className={executor.available ? "online" : ""} />{executor.name}
+              </button>
+            ))}
           </div>
         </header>
         <nav className="task-panel-tabs workspace-view-tabs" aria-label="任务工作区">
@@ -1205,40 +1668,95 @@ function LocalWorkspace({
           <button type="button" className="btn" aria-pressed={taskPanel === "card"} onClick={() => setTaskPanel("card")}><FileCheck2 size={13} />任务卡</button>
           <button type="button" className="btn" aria-pressed={taskPanel === "run"} disabled={!currentExecution} onClick={() => setTaskPanel("run")}><Activity size={13} />运行记录</button>
         </nav>
-        {currentExecution && taskPanel === "run" && <div className="chat-drafts">
-          {currentExecution.status !== "draft" && taskMessage && <p className="task-status-message" role="status">{taskMessage}</p>}
-          {currentExecution.context?.metric_result && <section className="task-workflow saved-task-config task-outcome">
-            <span><FileCheck2 size={15} />{currentExecution.context.metric_result.passed ? "指标验收通过" : "指标需要人工核对"}</span>
-            <p>{currentExecution.context.metric_result.detail}</p>
-          </section>}
-          {currentExecution.handoff_reason && <section className="task-workflow saved-task-config task-outcome">
-            <span><Workflow size={15} />待人工处理</span>
-            <p>{currentExecution.handoff_reason}</p>
-            {currentExecution.context?.workflow && <p><b>验收条件</b> {currentExecution.context.workflow.acceptance}</p>}
-            <div>
-              {currentExecution.status === "completed"
-                ? <button className="btn" onClick={() => updateDecision(currentExecution, "accepted")}>确认验收并采用</button>
-                : <button className="btn" onClick={() => retryExecution(currentExecution)}>生成重试草稿</button>}
-              <button className="btn" onClick={() => updateDecision(currentExecution, "rejected")}>结束交接，不采用</button>
+        {currentExecution && taskPanel === "run" && <div className="run-record" key={currentExecution.id}>
+          <section className="run-section run-summary">
+            <header>
+              <div className="run-controls">
+                <strong className="run-state" data-status={currentExecution.status}>{executionStatusLabels[currentExecution.status]}</strong>
+                {runVersion > 0 && <b>V{runVersion}</b>}
+                {!!currentExecution.is_baseline && <b>当前基准</b>}
+                {needsHandoff && <b className="run-warning">待人工处理</b>}
+                {currentExecution.decision_status === "rejected" && <b>不采用</b>}
+              </div>
+              <div className="run-controls">
+                <button className="btn" onClick={() => setTaskPanel("chat")}>继续对话</button>
+                {canEditTaskCard && <button className="btn" onClick={() => setTaskPanel("card")}>编辑任务卡</button>}
+                {runNeedsRetry && <button className="btn" onClick={() => retryExecution(currentExecution)}>生成重试草稿</button>}
+                {currentExecution.status === "completed" && <button className="btn" onClick={() => duplicateExecution(currentExecution)}>复用为新任务</button>}
+              </div>
+            </header>
+            <h3>{currentExecution.context?.optimization?.request || currentExecution.title}</h3>
+            <div className="run-meta">
+              <span>{executors.find((item) => item.id === currentExecution.executor_id)?.name || currentExecution.executor_id}</span>
+              <span>{taskPermission}</span>
+              {currentExecution.started_at && <time dateTime={currentExecution.started_at}>开始于 {new Date(currentExecution.started_at).toLocaleString()}</time>}
+              {runDuration != null && runDuration >= 0 && <span>耗时 {runDuration.toFixed(1)} 秒</span>}
+              {runResult?.exit_code != null && <span>退出码 {runResult.exit_code}</span>}
             </div>
+            {taskMessage && (executionIsActive || !["任务已加入值班队列", "任务已提交给 Agent 执行"].includes(taskMessage)) && <p role="status">{taskMessage}</p>}
+            {runLog?.error && <div className="run-controls">
+              <span className="run-warning">{runLog.error}</span>
+              <button className="btn" onClick={() => setDetailRevision((revision) => revision + 1)}>重新加载</button>
+            </div>}
+            {currentExecution.status === "draft" && <div className="run-preflight">
+              <header>
+                <b>运行前检查 · {!runPreflight ? "等待结果" : runPreflight.ready ? "通过" : "存在阻断项"}</b>
+                <button className="btn" onClick={() => setDetailRevision((revision) => revision + 1)}>重新检查</button>
+              </header>
+              {runPreflight?.checks.map((check) => <div key={check.id}>
+                <b className={check.ok ? "run-success" : "run-warning"}>{check.ok ? "通过" : "失败"} · {check.label}</b>
+                <span>{check.detail}</span>
+              </div>)}
+              {runPreflight?.missing_resources.map((item) => <p key={item.id}>缺失资源 · {item.name} · {item.path}</p>)}
+              {runPreflight?.warnings.map((warning) => <p key={warning}>{warning}</p>)}
+            </div>}
+            {runTrigger && currentExecution.status !== "draft" && <MonitorStatus rule={runTrigger} check={monitorCheck} />}
+            {metricResult && <div className="run-outcome">
+              <b className={metricResult.passed ? "run-success" : "run-warning"}>
+                {metricResult.passed ? "指标验收通过" : metricResult.value == null ? "指标未核验" : "指标未通过"}
+              </b>
+              <span>{metricResult.detail}</span>
+            </div>}
+            {candidateResult && <p className={candidateResult.published ? "run-success" : "run-warning"}>{candidateResult.detail}</p>}
+            {currentExecution.context?.strategy_candidate && !candidateResult && <p>使用方案候选 · {currentExecution.context.strategy_candidate.reason}</p>}
+            {(needsHandoff || currentExecution.error) && (needsHandoff || currentExecution.error) !== metricResult?.detail &&
+              <p className="run-warning">{needsHandoff || currentExecution.error}</p>}
+            {needsHandoff && currentExecution.context?.workflow?.acceptance && <p>验收条件 · {currentExecution.context.workflow.acceptance}</p>}
+          </section>
+          {runConclusion && runConclusion !== currentExecution.error && <section className="run-section">
+            <b>{currentExecution.status === "completed" ? "执行结论" : "最后回复"}</b>
+            <ChatReply text={runConclusion} />
           </section>}
-          {currentExecution.status !== "draft" && <article><span>你</span><p>{currentExecution.prompt}</p><small>{currentExecution.workspace}{currentExecution.parent_execution_id ? " · 由历史任务快照复用" : ""}</small></article>}
-          {currentExecution.status === "draft" && currentExecution.context?.strategy && <section className="strategy-chat-ready"><header><GitBranch size={15} /><span><b>已载入策略：{currentExecution.context.strategy.path?.join(" / ") || currentExecution.context.strategy.name}</b><small>策略是本轮工作的基础，不是完整任务</small></span></header><p>请在下方说明这次要解决的具体问题，例如新增数据所在目录、目标 question、希望调整的参数或需要新增的代码模块。发送后 Agent 才会开始执行。</p><div><span><Database size={11} />继承策略资源</span><span><Archive size={11} />继承历史记忆</span><span><Workflow size={11} />沿用验证流程</span></div></section>}
-          {currentExecution.status !== "draft" && currentExecution.context?.resources && currentExecution.context.resources.length > 0 && <div className="execution-context-row">{currentExecution.context.resources.map((resource) => <span key={resource.id}>{resource.kind === "capability" ? <Boxes size={11} /> : <Database size={11} />}{resource.name}</span>)}</div>}
-          {currentExecution.status === "draft" && <section className={`preflight-card ${executionPreflight?.ready ? "ready" : "blocked"}`}><header><span>{executionPreflight?.ready ? <CircleCheck size={14} /> : <CircleAlert size={14} />}<b>运行前检查</b></span><em>{!executionPreflight ? "检查中" : executionPreflight.ready ? "可以运行" : "存在阻断项"}</em></header>{executionPreflight && <div>{executionPreflight.checks.map((check) => <span className={check.ok ? "ok" : "fail"} key={check.id}>{check.ok ? <Check size={11} /> : <XCircle size={11} />}<b>{check.label}</b><small>{check.detail}</small></span>)}</div>}{executionPreflight && executionPreflight.warnings.length > 0 && <footer>{executionPreflight.warnings.map((warning) => <span key={warning}><CircleAlert size={10} />{warning}</span>)}</footer>}</section>}
-          <div className={`execution-state ${currentExecution.status}`}><Terminal size={14} /><span><b>{currentExecution.status === "draft" ? "任务草稿" : `任务状态：${currentExecution.status === "queued" ? "值班排队中" : currentExecution.status}`}</b><small>{currentExecution.error || `${currentExecution.executor_id} · 过程输出将持续保存在本机`}</small></span></div>
-          {(executionIsActive ? executionEvents : keyExecutionEvents).map((event, index) => { const text = executionEventText(event); return text ? <article className={`agent-event ${executionEventIsKey(event) ? "key-event" : ""}`} key={index}><span><Bot size={12} /></span><p>{text}</p></article> : null; })}
-          {!executionIsActive && technicalExecutionEvents.length > 0 && <details className="execution-technical-log"><summary><Terminal size={12} /><span><b>执行明细</b><small>{technicalExecutionEvents.length} 条命令、警告与运行日志</small></span><ChevronRight size={12} /></summary><div>{technicalExecutionEvents.map((event, index) => { const text = executionEventText(event); return <article className="agent-event technical-event" key={index}><span><Terminal size={11} /></span><p>{text}</p></article>; })}</div></details>}
-          {syncedStrategyName && <p className="task-status-message">已回写策略：{syncedStrategyName}</p>}
-          {executionResult && !syncedStrategyName && (!currentExecution.context?.dispatch_snapshot || currentExecution.is_baseline) && !currentExecution.handoff_reason && currentExecution.status === "completed" && !dismissedStrategySuggestions.has(currentExecution.id) && <section className="strategy-learning-action"><span><GitBranch size={14} /><div><b>{currentExecution.context?.strategy ? `建议更新策略：${currentExecution.context.strategy.name}` : "建议将本次结果生成策略"}</b><small>{currentExecution.context?.strategy ? "把本轮有效的问题、动作、验证和结论加入历史记忆。" : "Agent 将判断为新大类或归入现有大类，并保存可复用流程。"}</small></div></span><div>{!fullAuthorization && <button onClick={() => setDismissedStrategySuggestions((items) => new Set(items).add(currentExecution.id))}>暂不处理</button>}<button className="primary" onClick={() => void acceptStrategySuggestion(currentExecution).catch((error) => setTaskMessage(error instanceof Error ? error.message : "策略回写失败"))}>{currentExecution.context?.strategy ? "整理为策略迭代记录" : "生成标准模板与策略卡"}</button></div></section>}
-          {executionResult && <section className={`execution-result ${executionResult.status}`}><header><span><FileCheck2 size={15} /><b>执行结果</b>{!!currentExecution.is_baseline && <em>当前基准</em>}</span><div><em>{executionResult.status}</em>{["failed", "cancelled", "interrupted"].includes(currentExecution.status) ? <button onClick={() => retryExecution(currentExecution)}><RefreshCw size={11} />生成重试草稿</button> : <button onClick={() => duplicateExecution(currentExecution)}><RefreshCw size={11} />复用为新任务</button>}</div></header>{executionResult.decision_record && <article className="structured-record"><header><b>任务记忆</b><small>问题 · 证据 · 动作 · 验证 · 结论</small></header><dl><div><dt>问题</dt><dd>{executionResult.decision_record.problem}</dd></div><div><dt>证据</dt><dd>{executionResult.decision_record.evidence.map((item) => <span key={item}>{item}</span>)}</dd></div><div><dt>动作</dt><dd>{executionResult.decision_record.action}</dd></div><div><dt>验证</dt><dd>{executionResult.decision_record.validation}</dd></div><div><dt>结论</dt><dd>{executionResult.decision_record.conclusion}</dd></div></dl></article>}{!executionResult.decision_record && executionResult.final_message && <p>{executionResult.final_message}</p>}<div><span><small>事件</small><b>{executionResult.event_count}</b></span><span><small>本次修改</small><b>{executionResult.changed_by_execution?.length ?? executionResult.newly_changed_files.length}</b></span><span><small>退出码</small><b>{executionResult.exit_code ?? "-"}</b></span></div>{executionResult.change_details && executionResult.change_details.length > 0 ? <ul className="change-evidence">{executionResult.change_details.map((file) => { const review = executionResult.file_reviews?.[file.path]?.status || "pending"; return <li key={file.path}><em className={file.kind}>{file.kind === "created" ? "新增" : file.kind === "deleted" ? "删除" : "修改"}</em><code>{file.path}</code><small>{file.before_hash?.slice(0, 8) || "—"} → {file.after_hash?.slice(0, 8) || "—"}</small><span className="file-review-actions"><button className={review === "pending" ? "active" : ""} onClick={() => reviewFile(currentExecution, file.path, "pending")}>待审</button><button className={review === "approved" ? "active approved" : ""} onClick={() => reviewFile(currentExecution, file.path, "approved")}><Check size={9} />通过</button><button className={review === "rejected" ? "active rejected" : ""} onClick={() => reviewFile(currentExecution, file.path, "rejected")}><X size={9} />拒绝</button></span></li>; })}</ul> : (executionResult.changed_by_execution || executionResult.newly_changed_files).length > 0 && <ul>{(executionResult.changed_by_execution || executionResult.newly_changed_files).map((file) => <li key={file}>{file}</li>)}</ul>}{executionResult.diff_patch && <details className="diff-review"><summary><span>查看代码差异</span><small>{executionResult.diff_patch_file_count || 0} 个文件{executionResult.diff_patch_truncated ? " · 已截断" : ""}</small></summary><p>基于任务完成时的 Git 工作区；运行前已有改动可能包含其中。</p><pre>{executionResult.diff_patch}</pre></details>}<div className="decision-record"><input value={decisionNote} onChange={(event) => setDecisionNote(event.target.value)} maxLength={500} placeholder="可选：记录采用或放弃原因" /><span><button className={currentExecution.decision_status === "pending" ? "active" : ""} onClick={() => updateDecision(currentExecution, "pending")}>待观察</button><button className={currentExecution.is_baseline ? "active accepted" : ""} onClick={() => updateDecision(currentExecution, "accepted")}><Check size={10} />设为基准</button><button className={currentExecution.decision_status === "rejected" ? "active rejected" : ""} onClick={() => updateDecision(currentExecution, "rejected")}><X size={10} />不采用</button></span></div></section>}
+          {runResult && <RunChanges result={runResult} onReview={(path, status) => void reviewFile(currentExecution, path, status)} />}
+          {runResult && <section className="run-section run-decision">
+            <b>采用情况</b>
+            <input aria-label="决策说明" value={decisionNote} onChange={(event) => setDecisionNote(event.target.value)} maxLength={500} placeholder="记录采用或放弃的原因（可选）" />
+            <div className="run-controls">
+              <button className="btn" aria-pressed={currentExecution.decision_status === "pending"} onClick={() => updateDecision(currentExecution, "pending")}>待观察</button>
+              {currentExecution.status === "completed" && <button className="btn" aria-pressed={!!currentExecution.is_baseline} onClick={() => updateDecision(currentExecution, "accepted")}>{needsHandoff ? "确认验收并采用" : "设为基准"}</button>}
+              <button className="btn" aria-pressed={currentExecution.decision_status === "rejected"} onClick={() => updateDecision(currentExecution, "rejected")}>不采用</button>
+            </div>
+            {syncedStrategyName && <p>已回写方案 · {syncedStrategyName}</p>}
+            {canSuggestSolution && <div className="run-controls">
+              <button className="btn" onClick={() => void acceptStrategySuggestion(currentExecution).catch((error) => setTaskMessage(error instanceof Error ? error.message : "方案回写失败"))}>
+                {linkedStrategy ? "写入方案迭代记录" : "生成方案"}
+              </button>
+              {!fullAuthorization && <button className="btn" onClick={() => setDismissedStrategySuggestions((items) => new Set(items).add(currentExecution.id))}>暂不处理</button>}
+            </div>}
+          </section>}
+          <RunLog events={runLog?.events ?? []} active={executionIsActive} conclusion={runConclusion} />
+          <RunSnapshot execution={currentExecution} />
         </div>}
         {taskPanel !== "run" && <section className={`chat-composer task-config-panel ${taskPanel === "chat" ? "task-chat-panel" : ""}`}>
           {canEditTaskCard && taskPanel === "card" && <>
           <div className="optimization-mode-picker">{optimizationModes.map((mode) => <button className={optimizationMode === mode.id ? "active" : ""} title={mode.description} onClick={() => setOptimizationMode(mode.id)} key={mode.id}>{mode.label}</button>)}</div>
           <div className="task-config">
             <h2>核心任务与授权</h2>
-            <small>{linkedStrategy ? `回写目标：${linkedStrategy.path?.join(" / ") || linkedStrategy.name}` : "新业务线验证后，可从执行结果生成策略。"}</small>
+            <small>{linkedStrategy ? `关联方案：${linkedStrategy.path?.join(" / ") || linkedStrategy.name}` : "新业务线验证后，可从执行结果生成方案。"}</small>
+            {candidate && <div className="task-card-candidate">
+              <label><input type="checkbox" checked={useCandidate} onChange={(event) => setUseCandidate(event.target.checked)} />使用方案候选进行验证</label>
+              {useCandidate && <small>加入队列并配置指标后，全权授权下验收通过才会自动发布。</small>}
+            </div>}
             <p>{currentExecution?.context?.strategy?.name || activeProject?.name || "当前工作区"}</p>
             <div className="task-config-resources">
               {taskResources.map((resource) => <span key={resource.id}>{resource.name}</span>)}
@@ -1257,6 +1775,7 @@ function LocalWorkspace({
               <label>验收条件<textarea value={workflowAcceptance} onChange={(event) => setWorkflowAcceptance(event.target.value)} rows={2} /></label>
               <label>转人工条件<textarea value={workflowHandoff} onChange={(event) => setWorkflowHandoff(event.target.value)} rows={2} /></label>
             </div>
+            <MonitorCondition items={publishedMonitors.filter((item) => item.kind !== "usage")} value={monitorRule} onChange={setMonitorRule} />
             <details>
               <summary>指标验收（可选，仅值班任务）</summary>
               <label>项目内 JSON 路径<input value={metricFile} onChange={(event) => setMetricFile(event.target.value)} placeholder="reports/metrics.json" /></label>
@@ -1267,9 +1786,9 @@ function LocalWorkspace({
           </div>
 
           <div><span>{executionPermissionControls}</span><small>{taskMessage || (currentExecution?.status === "draft" && currentExecution.context?.strategy ? "请补充本轮具体任务后发送" : `AI 自动匹配全局资产 · ${executors.find((item) => item.id === activeExecutor)?.name || "未检测到 CLI"}`)}</small><div className="task-submit-actions">
-            <button type="button" className="btn" disabled={!prompt.trim() || workflowAiBusy} onClick={() => submitDraft("save")}>保存草稿</button>
-            <button type="button" className="btn" disabled={!prompt.trim() || workflowAiBusy} onClick={() => submitDraft()}>立即运行</button>
-            <button type="button" className="btn primary" disabled={!prompt.trim() || workflowAiBusy} onClick={() => submitDraft("enqueue")}>加入值班队列</button>
+            <button type="button" className="btn" disabled={!prompt.trim() || workflowAiBusy || chatRunBusy} onClick={() => void saveCard("save")}>保存草稿</button>
+            <button type="button" className="btn" disabled={!prompt.trim() || workflowAiBusy || chatRunBusy || !!monitorRule} onClick={() => void saveCard("start")}>立即运行</button>
+            <button type="button" className="btn primary" disabled={!prompt.trim() || workflowAiBusy || chatRunBusy} onClick={() => void saveCard("enqueue")}>加入值班队列</button>
           </div></div>
           </>}
           {taskPanel === "card" && !canEditTaskCard && currentExecution && <div className="task-config">
@@ -1297,7 +1816,7 @@ function LocalWorkspace({
                 {executions.map((item) => <option key={item.id} value={item.id}>{executionDisplayTitle(item.title, item)}</option>)}
               </select></label>
               {chatTask && <>
-                <button type="button" className="btn" onClick={() => setSelectedExecution(chatTask.id)}>打开任务</button>
+                <button type="button" className="btn" onClick={() => selectTask(chatTask.id)}>打开任务</button>
                 <button type="button" className="btn" onClick={() => duplicateExecution(chatTask)}>复用为草稿</button>
                 {["failed", "cancelled", "interrupted"].includes(chatTask.status) && <button type="button" className="btn" onClick={() => retryExecution(chatTask)}>生成重试草稿</button>}
                 {["queued", "running"].includes(chatTask.status) && <button type="button" className="btn" onClick={() => {
@@ -1318,60 +1837,143 @@ function LocalWorkspace({
               </div>}
               {analysisTurns.map((turn, index) => <div className="task-analysis-turn" key={index}>
                 <div className="task-analysis-user">
-                  <div className="task-message-meta">
-                    <small>你</small>
-                    <button type="button" className="chat-edit-message" onClick={() => {
-                      setAnalysisMessage(turn.input);
-                      chatInputRef.current?.focus();
-                    }}>编辑重发</button>
-                  </div>
                   <p>{turn.input}</p>
-                  {turn.delivery === "pending" && <small role="status">正在等待回复…</small>}
-                  {turn.delivery === "failed" && <small role="alert">{turn.error || "发送失败，可以编辑重发"}</small>}
+                  <button type="button" className="chat-edit-message" disabled={workflowAiBusy || turn.delivery === "pending"} onClick={() => editChatTurn(index)}>编辑重发</button>
                 </div>
-                {!turn.delivery && <div className="task-analysis-ai"><small>{turn.executor ? executors.find((item) => item.id === turn.executor)?.name || turn.executor : "AI 分析"}{turn.resumed ? " · 已续接会话" : ""}</small><p>{turn.reply}</p></div>}
+                <div className="task-analysis-ai">
+                  <small>{executors.find((item) => item.id === turn.executor)?.name ?? (turn.executor === "codex" ? "Codex CLI" : turn.executor || "AI 分析")}{turn.resumed ? " · 已续接会话" : ""}</small>
+                  <ChatExecutionEvents turn={turn} />
+                  {turn.observation && <div className="chat-observation">
+                    <ObservationText sample={turn.observation} />
+                    {typeof turn.observation.value === "number" && canEditTaskCard && !workflowAiBusy && <button type="button" className="btn" onClick={() => {
+                      const sample = turn.observation!;
+                      setMonitorRule({ monitor_id: sample.id, version: sample.version, operator: "<", threshold: "", interval_seconds: "60" });
+                      setTaskPanel("card");
+                    }}>设置触发条件</button>}
+                  </div>}
+                  {turn.delivery && turn.events?.at(-1)?.kind === "delta" && <ChatReply text={turn.events.at(-1)?.text || ""} />}
+                  {turn.delivery === "pending" && turn.events?.at(-1)?.kind !== "delta" && <small role="status">正在等待回复…</small>}
+                  {turn.delivery === "failed" && <small role="alert">{turn.error || "发送失败，可以编辑重发"}</small>}
+                  {!turn.delivery && <ChatReply text={turn.reply} />}
+                </div>
               </div>)}
-              {strategyPromptProposal && <section className="task-chat-strategy-change">
-                <b>策略变更建议</b>
-                <p>{strategyPromptProposal.reason}</p>
-                <details><summary>查看修改前后</summary>
-                  <p>修改前</p><pre>{strategyPromptProposal.before}</pre>
-                  <p>修改后</p><pre>{strategyPromptProposal.prompt}</pre>
+              {pendingSolution && !editingTurn && <section className="task-chat-strategy-change">
+                <b>方案变更草稿 · {solutionName}</b>
+                <p>{pendingSolution.reason}</p>
+                <details ref={chatSolutionPreviewRef}><summary>查看修改前后</summary>
+                  <p>原版本 · {pendingSolution.version}</p>
+                  <SolutionPromptDiff {...pendingSolution} />
                 </details>
-                <button type="button" className="btn primary" disabled={applyingStrategyPrompt || workflowAiBusy} onClick={applyStrategyPromptProposal}>{applyingStrategyPrompt ? "正在应用…" : "应用到关联策略"}</button>
+                <div className="chat-task-actions">
+                  <button type="button" className="btn primary" disabled={applyingStrategyPrompt || workflowAiBusy || chatRunBusy || executionIsActive} onClick={() => {
+                    if (canEditTaskCard) {
+                      setUseCandidate(true);
+                      setTaskPanel("card");
+                    } else void saveCard("save", undefined, true);
+                  }}>{canEditTaskCard ? "用候选验证" : "创建下一版验证任务"}</button>
+                  <button type="button" className="btn" disabled={applyingStrategyPrompt || workflowAiBusy || chatRunBusy || executionIsActive} onClick={applyStrategyPromptProposal}>{applyingStrategyPrompt ? "正在发布…" : "手动发布到方案"}</button>
+                </div>
               </section>}
-              {workflowProposal && <div className="task-chat-proposal">
-                <span><FileCheck2 size={15} />{prompt.trim() ? "任务卡补充建议" : "任务卡建议"}</span>
-                <button type="button" className="btn" disabled={workflowAiBusy} onClick={applyWorkflowProposal}>{!canEditTaskCard ? "生成下一版任务卡" : prompt.trim() ? "补充任务卡" : "生成任务卡"}</button>
-                {!executionIsActive && <div className="chat-task-actions">
-                  <button type="button" className="btn primary" disabled={workflowAiBusy || chatRunBusy} onClick={startFromChat}>按当前权限执行</button>
-                </div>}
-
+              {workflowProposal && !editingTurn && <div ref={chatTaskProposalRef}>
+                <TaskProposalPreview key={workflowProposal.turnIndex} current={cardValues} proposal={workflowProposal}
+                  busy={workflowAiBusy || chatRunBusy || applyingStrategyPrompt || executionIsActive} canRun={!executionIsActive && !monitorRule}
+                  onApply={(card, run) => void saveCard(run ? "start" : "save", card)} />
               </div>}
             </div>
-            {!canEditTaskCard && currentExecution && <div className="chat-run-status">
-              <span>本轮执行 · {currentExecution.status}{currentExecution.error ? ` · ${currentExecution.error}` : ""}</span>
+            {!canEditTaskCard && currentExecution && <div className={`chat-run-status ${currentExecution.status}`} role="status" aria-live="polite">
+              <div>
+                <strong>{currentExecution.handoff_reason ? "待人工处理" : executionStatusLabels[currentExecution.status]}</strong>
+                <span>{executors.find((item) => item.id === currentExecution.executor_id)?.name || currentExecution.executor_id}</span>
+                {currentExecution.finished_at && <time dateTime={currentExecution.finished_at}>
+                  结束于 {new Date(currentExecution.finished_at).toLocaleTimeString()}
+                </time>}
+                {currentExecution.handoff_reason || currentExecution.error || currentExecution.context?.metric_result ? <p>
+                  {currentExecution.handoff_reason || currentExecution.error || currentExecution.context?.metric_result?.detail}
+                </p> : !executionIsActive && runResult?.status === currentExecution.status && <p>
+                  修改 {runResult.changed_by_execution?.length ?? runResult.newly_changed_files.length} 个文件
+                  {runResult.exit_code != null ? ` · 退出码 ${runResult.exit_code}` : ""}
+                </p>}
+              </div>
               <button type="button" className="btn" onClick={() => setTaskPanel("run")}>查看运行记录</button>
             </div>}
             <div className="task-chat-composer">
-              {analysisError ? <p role="alert">{analysisError}</p> : taskMessage && <small role="status">{taskMessage}</small>}
+              {editingTurn && <div className="chat-edit-notice">
+                <small role="status">编辑第 {editingTurn.index + 1} 轮。重发会替换这一轮及之后的对话。</small>
+                <button type="button" className="btn" onClick={() => {
+                  setAnalysisMessage(editingTurn.previousInput);
+                  setEditingTurn(undefined);
+                }}>取消编辑</button>
+              </div>}
+              {analysisError ? <p role="alert">{analysisError}</p> : taskMessage && (canEditTaskCard || !["任务已提交给 Agent 执行", "任务已加入值班队列"].includes(taskMessage)) && <small role="status">{taskMessage}</small>}
               <form onSubmit={(event) => { event.preventDefault(); void analyzeWorkflow(); }}>
-                <textarea ref={chatInputRef} aria-label="给 AI 的消息" value={analysisMessage} onChange={(event) => setAnalysisMessage(event.target.value)}
+                <textarea ref={chatInputRef} aria-label="给 AI 的消息" disabled={!activeProject || removingProject} value={analysisMessage} onChange={(event) => setAnalysisMessage(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
                       event.preventDefault();
                       void analyzeWorkflow();
                     }
                   }}
-                  placeholder={analysisTurns.length ? "补充条件、回答问题或调整方案" : "描述问题，让 AI 帮你拆解成任务"} rows={2} />
+                  placeholder={!activeProject ? "导入本地项目后开始 Chat" : analysisTurns.length ? "补充条件、回答问题或调整方案" : "描述问题，让 AI 帮你拆解成任务"} rows={2} />
                 <div>
                   <small>Enter 发送 · Shift+Enter 换行</small>
-                  <button type="submit" className="btn primary" disabled={workflowAiBusy || (!analysisMessage.trim() && (!prompt.trim() || analysisTurns.length > 0))}><Send size={14} />{analysisTurns.length ? "发送" : "分析任务"}</button>
+                  {workflowAiBusy && <button type="button" className="btn" onClick={() => {
+                    const active = workflowAiRequest.current;
+                    if (active) {
+                      manuallyStoppedChat.current = active;
+                      active.abort();
+                    }
+                  }}>停止本轮</button>}
+                  <button type="button" className="btn" disabled={!!editingTurn || workflowAiBusy || !analysisTurns.some((turn) => !turn.delivery)} onClick={() => void analyzeWorkflow("task")}>整理任务卡</button>
+                  {linkedStrategy && <button type="button" className="btn" disabled={!!editingTurn || workflowAiBusy || !analysisTurns.some((turn) => !turn.delivery)} onClick={() => void analyzeWorkflow("solution")}>整理方案变更</button>}
+                  <button type="submit" className="btn primary" disabled={!activeProject || removingProject || workflowAiBusy || !analysisMessage.trim() || !executors.some((item) => item.id === activeExecutor && item.available)}>
+                    <Send size={14} />{editingTurn ? "确认重发" : "发送"}{fullAuthorization || permissionMode === "workspace_write" ? "并允许修改" : ""}
+                  </button>
                 </div>
               </form>
               <div className="chat-permission-row">
                 {executionPermissionControls}
-                <small>对话用于分析和补充。按当前权限执行时，授权随本轮任务保存。</small>
+                {publishedMonitors.length > 0 && <label className="chat-model-setting">监控
+                    <select aria-label="本轮监控服务" value={monitorId} disabled={workflowAiBusy} onChange={(event) => {
+                      setMonitorId(event.target.value);
+                      setReport({ query: "health", at: "" });
+                    }}>
+                      <option value="">本轮不读取</option>
+                      {publishedMonitors.map((item) => <option key={item.id} value={item.id}>{item.name}{item.field ? ` · ${item.field}` : ""}</option>)}
+                    </select>
+                  </label>}
+                {reportSelected && <ReportSelector {...report} disabled={workflowAiBusy} change={(query, at) => setReport({ query, at })} />}
+                {monitors.error && <small>{monitors.error}</small>}
+                {activeExecutor === "codex" && <>
+                  <label className="chat-model-setting">模型 {codexCatalogFailed
+                    ? <input value={codexModel} onChange={(event) => { setCodexModel(event.target.value); setCodexEffort(""); }} placeholder="默认或输入模型 ID" maxLength={100} />
+                    : <select value={codexModel} onChange={(event) => { setCodexModel(event.target.value); setCodexEffort(""); }}>
+                      <option value="">Codex 默认</option>
+                      {codexModels.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+                    </select>}</label>
+                  <label className="chat-model-setting">推理强度
+                    <select value={codexEffort} onChange={(event) => setCodexEffort(event.target.value)} disabled={!codexEfforts.length}>
+                      <option value="">默认</option>
+                      {codexEfforts.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+                    </select>
+                  </label>
+                  {codexCatalogFailed && <small>模型列表读取失败，可沿用 Codex 默认配置。</small>}
+                </>}
+                {activeExecutor === "claude" && <>
+                  <label className="chat-model-setting">模型
+                    <select value={claudeModel} onChange={(event) => setClaudeModel(event.target.value)}>
+                      <option value="">Claude 默认</option>
+                      {["sonnet", "opus", "haiku"].map((model) => <option key={model} value={model}>{model}</option>)}
+                    </select>
+                  </label>
+                  <label className="chat-model-setting">推理强度
+                    <select value={claudeEffort} onChange={(event) => setClaudeEffort(event.target.value)}>
+                      <option value="">默认</option>
+                      {["low", "medium", "high", "xhigh", "max"].map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+                    </select>
+                  </label>
+                </>}
+                {activeExecutor === "dsh" && <small>模型与推理强度由 DSH 配置</small>}
+                <label><input type="checkbox" checked={attachChatContext} onChange={(event) => setAttachChatContext(event.target.checked)} disabled={!currentExecution} /> 本轮附带已保存的任务与方案</label>
               </div>
             </div>
           </div>}
@@ -1380,45 +1982,130 @@ function LocalWorkspace({
 
       <div className="pane-resizer right" role="separator" aria-label="调整信息面板宽度" onPointerDown={(event) => resizePane(event, "right")} />
 
-      <aside className="workspace-context">
-        <header><b>任务详情</b><small>{currentExecution ? detailStatus[currentExecution.status] : "新任务"}</small></header>
-        <section className="task-detail-summary">
-          <span><Terminal size={15} />本轮上下文</span>
-          {detailGoal && <p className="task-detail-goal">{detailGoal}</p>}
-          <dl>
-            <dt>项目</dt><dd title={activeProject?.path}>{activeProject?.name || "未选择项目"}</dd>
-            {linkedStrategy && <><dt>解决方案</dt><dd>{linkedStrategy.path?.join(" / ") || linkedStrategy.name}</dd></>}
-            <dt>执行器</dt><dd>{canEditTaskCard ? activeExecutor : currentExecution?.executor_id}</dd>
-            <dt>执行权限</dt><dd>{detailPermission}</dd>
+      <aside className="workspace-context" aria-label="本轮状态">
+        <header><b>本轮状态</b></header>
+        <section className="task-context-progress">
+          <h3><Activity size={15} />进度与结果</h3>
+          <dl className="task-context-status" role="status">
+            <div><dt>{chatExecutorName}</dt><dd data-state={chatState}>{chatStatus}</dd></div>
+            {currentExecution && currentExecution.status !== "draft" && <div>
+              <dt>任务运行</dt><dd data-state={needsHandoff ? "failed" : currentExecution.status}>{needsHandoff ? "待人工" : executionStatusLabels[currentExecution.status]}</dd>
+            </div>}
           </dl>
+          {metricResult && <div className="task-context-result">
+            <b>{metricResult.passed ? "指标验收通过" : metricResult.value != null ? "指标未通过" : "指标未核验"}</b>
+            {metricResult.detail !== needsHandoff && <p>{metricResult.detail}</p>}
+          </div>}
+          {runTrigger && currentExecution?.status !== "draft" && <MonitorStatus rule={runTrigger} check={monitorCheck} />}
+          {runResult && <p>本次修改 {runResult.changed_by_execution?.length ?? runResult.newly_changed_files.length} 个文件{runResult.exit_code != null ? ` · 退出码 ${runResult.exit_code}` : ""}</p>}
+          {currentExecution && currentExecution.status !== "draft" && !needsHandoff && !runIssue && !showSolutionFollowUp && taskPanel !== "run" &&
+            <button type="button" className="btn" onClick={() => setTaskPanel("run")}>查看运行记录</button>}
         </section>
-        {detailResources.length > 0 && <section className="task-specific-resources">
-          <span><PackageCheck size={15} />本轮资源 · {detailResources.length}</span>
-          <ul className="task-detail-resources">{detailResources.slice(0, 5).map((resource) => <li key={resource.id}>
-            {resource.kind === "capability" ? <Boxes size={12} /> : <Database size={12} />}
-            <span>{resource.name}{resource.dataset_version && <small>数据集版本 · {resource.dataset_version.version}</small>}</span>
-          </li>)}</ul>
-          {detailResources.length > 5 && <details><summary>其余 {detailResources.length - 5} 项</summary><ul className="task-detail-resources">{detailResources.slice(5).map((resource) => <li key={resource.id}>{resource.name}</li>)}</ul></details>}
+        {(needsHandoff || runIssue || blockedPreflight || chatFailure || hasChatSuggestion || showSolutionFollowUp) && <section className="task-context-next">
+          <h3><CircleAlert size={15} />下一步</h3>
+          {(needsHandoff || runIssue) && <div className="task-context-item">
+            <b>{needsHandoff ? "需要人工处理" : "检查任务执行"}</b>
+            <p>{needsHandoff || runIssue}</p>
+            {taskPanel !== "run" && <button type="button" className="btn" onClick={() => setTaskPanel("run")}>查看运行记录</button>}
+          </div>}
+          {chatFailure && <div className="task-context-item">
+            <b>本轮 Chat 未完成</b>
+            {chatFailure.error && <p>{chatFailure.error}</p>}
+            <button type="button" className="btn" onClick={() => editChatTurn(analysisTurns.length - 1)}>编辑重发本轮</button>
+          </div>}
+          {blockedPreflight && <div className="task-context-item">
+            <b>已保存任务的预检未通过</b>
+            <p>{blockedPreflight.checks.filter((check) => !check.ok).map((check) => check.label).join("、")}</p>
+            {blockedPreflight.missing_resources.length > 0 && <p>资源缺失：{blockedPreflight.missing_resources.slice(0, 2).map((resource) => resource.name).join("、")}{blockedPreflight.missing_resources.length > 2 ? ` 等 ${blockedPreflight.missing_resources.length} 项` : ""}</p>}
+            {taskPanel !== "run" && <button type="button" className="btn" onClick={() => setTaskPanel("run")}>查看预检详情</button>}
+          </div>}
+          {showChatSuggestions && pendingSolution && <div className="task-context-item">
+            <b>有方案变更建议</b>
+            <button type="button" className="btn" onClick={() => {
+              const preview = chatSolutionPreviewRef.current;
+              if (!preview) return;
+              preview.open = true;
+              preview.querySelector("summary")?.focus();
+            }}>查看方案变更</button>
+          </div>}
+          {showChatSuggestions && workflowProposal && <div className="task-context-item">
+            <b>有任务卡建议</b>
+            <button type="button" className="btn" onClick={() => chatTaskProposalRef.current?.querySelector("button")?.focus()}>查看任务卡建议</button>
+          </div>}
+          {showSolutionFollowUp && <div className="task-context-item">
+            <b>有通过指标验收的执行结果</b>
+            <button type="button" className="btn" onClick={() => setTaskPanel("run")}>查看可沉淀结果</button>
+          </div>}
         </section>}
-        {currentExecution && currentExecution.status !== "draft" && <section className="task-detail-outcome">
-          <span><FileCheck2 size={15} />执行结果</span>
-          {currentExecution.handoff_reason ? <p>{currentExecution.handoff_reason}</p>
-            : currentExecution.error ? <p>{currentExecution.error}</p>
-            : currentExecution.context?.metric_result ? <p>{currentExecution.context.metric_result.detail}</p>
-            : executionResult && <p>修改 {executionResult.changed_by_execution?.length ?? executionResult.newly_changed_files.length} 个文件{executionResult.exit_code != null ? ` · 退出码 ${executionResult.exit_code}` : ""}</p>}
-          <button type="button" onClick={() => setTaskPanel("run")}>查看运行记录</button>
-        </section>}
-        {currentExecution?.context?.dispatch_snapshot && <section className="task-detail-snapshot">
-          <details><summary>投递版本与数据摘要</summary>
-            <p><b>Git 提交</b> {currentExecution.context.dispatch_snapshot.git_revision || "未记录"}</p>
-            {currentExecution.context.dispatch_snapshot.datasets?.map((dataset) => <p key={dataset.name}>{dataset.name} · {dataset.group_count} 组 · <code title={dataset.digest}>{dataset.digest.slice(0, 12)}</code></p>)}
+        {activeProject && <section className="task-detail-summary">
+          <h3><GitBranch size={15} />关联方案</h3>
+          <p className="task-context-solution">{solutionName || "未关联方案"}</p>
+          {candidateResult && <p>{candidateResult.detail}</p>}
+          {!candidateResult && currentExecution?.context?.strategy_candidate && <p>本任务使用方案候选</p>}
+          <details className="task-context-disclosure" key={taskChatKey}>
+            <summary>上下文与配置资源{detailResources.length > 0 ? ` · ${detailResources.length} 项` : ""}</summary>
+            <dl>
+              <dt>项目</dt><dd title={activeProject.path}>{activeProject.name}</dd>
+              <dt>Chat 权限</dt><dd>{chatPermission}</dd>
+              {!canEditTaskCard && <><dt>任务权限</dt><dd>{taskPermission}</dd></>}
+              {detailGoal && <><dt>任务目标</dt><dd className="task-detail-goal">{detailGoal}</dd></>}
+            </dl>
+            {detailResources.length > 0 && <ul className="task-detail-resources">{detailResources.map((resource) => <li key={resource.id}>
+              {resource.kind === "capability" ? <Boxes size={12} /> : <Database size={12} />}
+              <span>{resource.name}{resource.dataset_version && <small>数据集版本 · {resource.dataset_version.version}</small>}</span>
+            </li>)}</ul>}
           </details>
         </section>}
-        {currentExecution && <>
-          {executionLineage.length > 1 && <section className="execution-lineage"><span><GitBranch size={15} />任务迭代链 · {executionLineage.length}</span><div>{executionLineage.map((item, index) => <button className={`${item.is_current ? "current" : ""} ${item.is_baseline ? "baseline" : ""}`} onClick={() => setSelectedExecution(item.id)} key={item.id}><i className={item.status} /> <b>V{index + 1}</b><small>{item.status} · 修改 {item.changed_count} · {item.is_baseline ? "当前基准" : item.decision_status === "accepted" ? "历史保留" : item.decision_status === "rejected" ? "不采用" : "待观察"}</small></button>)}</div>{executionComparison && <article className="version-comparison"><header><b>与上一版本对比</b><small>{executionComparison.parent.status} → {executionComparison.current.status}</small></header><div><span className={executionComparison.prompt_changed ? "changed" : ""}>提示词 {executionComparison.prompt_changed ? "已调整" : "未变化"}</span><span className={executionComparison.permission_changed ? "changed" : ""}>权限 {executionComparison.permission_changed ? "已调整" : "未变化"}</span><span className={executionComparison.executor_changed ? "changed" : ""}>执行器 {executionComparison.executor_changed ? "已调整" : "未变化"}</span></div><p>修改文件 {executionComparison.parent.changed_count} → {executionComparison.current.changed_count} · 退出码 {executionComparison.parent.exit_code ?? "-"} → {executionComparison.current.exit_code ?? "-"}</p></article>}</section>}
-        </>}
+        {(dispatchSnapshot || versionHistory.length > 1 || previousVersion) && <section className="task-context-versions">
+          <details className="task-context-disclosure" key={taskChatKey}>
+            <summary>版本与执行快照</summary>
+            {dispatchSnapshot && <div className="task-context-snapshot">
+              <p>Git 提交 <code title={dispatchSnapshot.git_revision || undefined}>{dispatchSnapshot.git_revision?.slice(0, 12) || "未记录"}</code></p>
+              {dispatchSnapshot.datasets?.map((dataset) => <p key={`${dataset.root}:${dataset.digest}`}>{dataset.name} · {dataset.group_count} 组 · <code title={dataset.digest}>{dataset.digest.slice(0, 12)}</code></p>)}
+            </div>}
+            {versionHistory.length > 1 && <div className="execution-lineage"><div>{versionHistory.map((item, index) => <button type="button"
+              className={`${item.is_current ? "current" : ""} ${item.is_baseline ? "baseline" : ""}`} aria-current={item.is_current ? "true" : undefined}
+              onClick={() => selectTask(item.id)} key={item.id}>
+              <i className={item.status} /><b>V{index + 1}</b><small>{executionStatusLabels[item.status as ExecutionInfo["status"]] || item.status} · 修改 {item.changed_count}{item.is_baseline ? " · 当前基准" : item.decision_status === "rejected" ? " · 不采用" : ""}</small>
+            </button>)}</div></div>}
+            {previousVersion && <article className="version-comparison">
+              <b>与上一版本对比</b>
+              <div>
+                <span className={previousVersion.prompt_changed ? "changed" : ""}>提示词 {previousVersion.prompt_changed ? "已调整" : "未变化"}</span>
+                <span className={previousVersion.permission_changed ? "changed" : ""}>权限 {previousVersion.permission_changed ? "已调整" : "未变化"}</span>
+                <span className={previousVersion.executor_changed ? "changed" : ""}>执行器 {previousVersion.executor_changed ? "已调整" : "未变化"}</span>
+              </div>
+              <p>修改文件 {previousVersion.parent.changed_count} → {previousVersion.current.changed_count} · 退出码 {previousVersion.parent.exit_code ?? "—"} → {previousVersion.current.exit_code ?? "—"}</p>
+            </article>}
+          </details>
+        </section>}
       </aside>
-      {contextPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setContextPicker(null); }}><section className="context-picker"><header><span>{pickerIsCapability ? <Boxes size={18} /> : <Database size={18} />}<div><b>{pickerIsCapability ? "添加能力上下文" : "添加数据上下文"}</b><small>{contextPicker.startsWith("draft-") ? "选择本次任务使用的资源" : "保存为项目默认资源，用于后续新任务"}</small></div></span><button onClick={() => setContextPicker(null)}><X size={15} /></button></header><label><Search size={14} /><input value={contextSearch} onChange={(event) => setContextSearch(event.target.value)} placeholder="检索名称、说明或类型" /></label><div className="context-option-list">{!contextLoading && visibleContextOptions.map((option) => { const selected = pickerSelectedContexts.some((item) => item.id === option.id); return <button className={selected ? "selected" : ""} onClick={() => toggleContext(option)} key={option.id}><i>{option.kind === "capability" ? <Boxes size={15} /> : <Database size={15} />}</i><span><b>{option.name}</b><small>{option.kind === "capability" ? `${option.type || "能力"} · ${option.invocation || "未填写调用方式"}` : option.dataset_version ? "数据集版本" : option.kind === "dataset" ? "标准数据集" : "原始数据源"}</small><p>{option.summary}</p></span><em>{selected ? <Check size={14} /> : <Plus size={14} />}</em></button>; })}{contextLoading && <p className="context-picker-empty">正在整理资源上下文…</p>}{!contextLoading && visibleContextOptions.length === 0 && <p className="context-picker-empty">没有匹配的资源</p>}</div><footer><span>已选择 <b>{pickerSelectedContexts.length}</b> 项</span><button onClick={() => setContextPicker(null)}>完成</button></footer></section></div>}
+      {solutionPlacement && currentExecution && <div className="import-backdrop" onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !savingSolution) setSolutionPlacement(undefined);
+      }}>
+        <section className="strategy-editor solution-placement-panel" role="dialog" aria-modal="true" aria-label="确认业务归属">
+          <header><b>确认业务归属</b></header>
+          <div>
+            <label>所属分组<select value={solutionPlacement.target} disabled={savingSolution} onChange={(event) => setSolutionPlacement({ ...solutionPlacement, target: event.target.value })}>
+              <option value="">请选择</option>
+              {solutionPlacement.parents.map((item) => <option key={item.id} value={item.id}>{item.name} 下新增子方案</option>)}
+              <option value="new-main">新建业务大类</option>
+            </select></label>
+            <label>方案名称<input maxLength={160} value={solutionPlacement.name} disabled={savingSolution} onChange={(event) => setSolutionPlacement({ ...solutionPlacement, name: event.target.value })} /></label>
+          </div>
+          {solutionPlacementError && <p role="alert">{solutionPlacementError}</p>}
+          <footer><button className="btn" disabled={savingSolution} onClick={() => setSolutionPlacement(undefined)}>取消</button>
+            <button className="btn primary" disabled={savingSolution || !solutionPlacement.target || !solutionPlacement.name.trim()} onClick={async () => {
+              setSavingSolution(true);
+              setSolutionPlacementError("");
+              try { await acceptStrategySuggestion(currentExecution, solutionPlacement); }
+              catch (error) { setSolutionPlacementError(error instanceof Error ? error.message : "方案保存失败"); }
+              finally { setSavingSolution(false); }
+            }}>{savingSolution ? "保存中…" : "保存方案"}</button>
+          </footer>
+        </section>
+      </div>}
+      {contextPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setContextPicker(null); }}><section className="context-picker"><header><span>{pickerIsCapability ? <Boxes size={18} /> : <Database size={18} />}<div><b>{pickerIsCapability ? "添加能力上下文" : "添加数据上下文"}</b><small>{contextPicker.startsWith("draft-") ? "选择本次任务使用的资源" : "保存为项目默认资源，用于后续新任务"}</small></div></span><button onClick={() => setContextPicker(null)}><X size={15} /></button></header><label><Search size={14} /><input value={contextSearch} maxLength={300} onChange={(event) => { setContextSearch(event.target.value); setCapabilityPage(0); }} aria-label="查询资源" placeholder={pickerIsCapability ? "名称、用途或运行环境" : "检索名称或说明"} /></label><div className="context-option-list">{!pickerLoading && visibleContextOptions.map((option) => { const selected = pickerSelectedContexts.some((item) => item.id === option.id); return <button className={selected ? "selected" : ""} onClick={() => toggleContext(option)} key={option.id}><i>{option.kind === "capability" ? <Boxes size={15} /> : <Database size={15} />}</i><span><b>{option.name}</b><small>{option.kind === "capability" ? `${option.type || "能力"} · ${option.invocation || "未填写调用方式"}` : option.dataset_version ? "数据集版本" : option.kind === "dataset" ? "标准数据集" : "原始数据源"}</small><p>{option.summary}</p></span><em>{selected ? <Check size={14} /> : <Plus size={14} />}</em></button>; })}{pickerLoading && <p className="context-picker-empty">正在整理资源上下文…</p>}{capabilityPickerSearch.error && <p role="alert">{capabilityPickerSearch.error}</p>}{!pickerLoading && !capabilityPickerSearch.error && visibleContextOptions.length === 0 && <p className="context-picker-empty">没有匹配的资源</p>}</div>{capabilityPickerSearch.result && <CapabilitySearchPaging page={capabilityPage} total={capabilityPickerSearch.result.total} pageSize={20} onChange={setCapabilityPage} />}<footer><span>已选择 <b>{pickerSelectedContexts.length}</b> 项</span><button onClick={() => setContextPicker(null)}>完成</button></footer></section></div>}
       {projectPicker && <div className="context-picker-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProjectPicker(false); }}><section className="context-picker project-picker"><header><span><FolderTree size={18} /><div><b>添加本地项目</b><small>项目目录是 Agent 的固定工作范围，默认使用目录名</small></div></span><button onClick={() => setProjectPicker(false)}><X size={15} /></button></header><div className="project-fields"><label><span>项目名称（可选）</span><input value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder={projectPath ? projectPath.split(/[\\/]/).filter(Boolean).at(-1) : "默认使用目录名称"} /></label><label><span>项目目录</span><input value={projectPath} onChange={(event) => setProjectPath(event.target.value)} placeholder="选择或输入本地目录" /></label></div><nav><button disabled={!projectParent} onClick={() => projectParent && browseProjectDirectory(projectParent)}><ChevronLeft size={13} />上一级</button><button onClick={() => browseProjectDirectory()}><HardDrive size={13} />磁盘</button></nav><div className="project-directory-list">{!projectPath ? projectRoots.map((root) => <button onClick={() => browseProjectDirectory(root)} key={root}><HardDrive size={14} /><span>{root}</span><ChevronRight size={13} /></button>) : projectDirectories.length ? projectDirectories.map((entry) => <button onClick={() => browseProjectDirectory(entry.path)} key={entry.path}><Folder size={14} /><span>{entry.name}</span><ChevronRight size={13} /></button>) : <p>当前目录没有可见子目录，可直接添加此目录</p>}</div><footer><code>{projectPath || "请选择项目目录"}</code><button disabled={!projectPath} onClick={registerProject}>添加项目</button></footer></section></div>}
     </div>
   );
@@ -1433,10 +2120,505 @@ interface StrategyPromptRevision {
   created_at: string;
 }
 
-function StrategyLibrary({ openWorkspace }: { openWorkspace: (projectId: string, executionId: string) => void }) {
+interface SolutionSources {
+  grouping_key: string;
+  grouping_rule: string;
+  source_files: string[];
+  dataset_category: string;
+  dataset_branch: string;
+}
+
+interface SolutionBusinessContext {
+  project: { name: string; root: string };
+  configured_sources: Partial<SolutionSources>;
+  grouping_key: string;
+  grouping_rule: string;
+  partition_origin?: PartitionOrigin | null;
+  source_files: { path: string; available: boolean }[];
+  source_candidates: string[];
+  children: { name: string; kind: string }[];
+  data: {
+    category: string;
+    branch: string;
+    root: string | null;
+    explicit_mapping: boolean;
+    partition_mapping?: boolean;
+    note: string;
+    matches: { branch: string; count: number; versions: { name: string; count: number }[] }[];
+  };
+  capabilities: { id: string; name: string; type: string; summary: string }[];
+}
+
+function SolutionContextPanel({ strategy, onClose, onSave }: {
+  strategy: StrategyInfo;
+  onClose: () => void;
+  onSave: (updated: StrategyInfo) => void;
+}) {
+  const [business, setBusiness] = useState<SolutionBusinessContext>();
+  const [fields, setFields] = useState({ grouping_key: "", grouping_rule: "", files: "", dataset_category: "", dataset_branch: "" });
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const request = new AbortController();
+    fetch(`/api/strategies/${strategy.id}/business-context`, { signal: request.signal })
+      .then((response) => {
+        if (!response.ok) throw new Error("无法读取方案上下文");
+        return response.json() as Promise<SolutionBusinessContext>;
+      })
+      .then((result) => {
+        if (request.signal.aborted) return;
+        const own = result.configured_sources;
+        setFields({
+          grouping_key: own.grouping_key || "", grouping_rule: own.grouping_rule || "",
+          files: own.source_files?.join("\n") || "",
+          dataset_category: own.dataset_category || "", dataset_branch: own.dataset_branch || "",
+        });
+        setBusiness(result);
+      })
+      .catch(() => { if (!request.signal.aborted) setError("无法读取方案上下文"); });
+    return () => request.abort();
+  }, [strategy.id]);
+
+  const save = async () => {
+    if (saving) return;
+    setSaving(true);
+    setError("");
+    const { files, ...values } = fields;
+    try {
+      const response = await fetch(`/api/strategies/${strategy.id}/business-context`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...values, version: strategy.updated_at, source_files: files.split("\n").map((line) => line.trim()).filter(Boolean) }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "保存失败，请检查来源文件和字段长度");
+      onSave(payload as StrategyInfo);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <div className="import-backdrop" onMouseDown={(event) => {
+    if (event.target === event.currentTarget && !saving) onClose();
+  }}>
+    <section className="strategy-editor strategy-history-panel solution-context-panel" role="dialog" aria-modal="true" aria-label="方案上下文">
+      <header><span><b>方案上下文</b><small>{strategy.name}</small></span>
+        <button type="button" className="btn" aria-label="关闭方案上下文" disabled={saving} onClick={onClose}><X size={16} /></button>
+      </header>
+      <div className="strategy-history-list">
+        {error && <p role="alert">{error}</p>}
+        {!business && !error && <p role="status">正在读取项目来源与资源…</p>}
+        {business && <>
+          <p>{business.project.name} · <code>{business.project.root}</code></p>
+          <fieldset disabled={saving}>
+            <legend>划分依据</legend>
+            <label>分组字段<input maxLength={80} value={fields.grouping_key} onChange={(event) => setFields({ ...fields, grouping_key: event.target.value })} placeholder={business.grouping_key || "例如 question 或 models"} /></label>
+            <label>划分规则<textarea maxLength={2000} rows={2} value={fields.grouping_rule} onChange={(event) => setFields({ ...fields, grouping_rule: event.target.value })} placeholder={business.grouping_rule || "说明从哪个入口取键、如何拆分子类型"} /></label>
+            <label>项目来源文件（每行一个相对路径）<textarea rows={3} value={fields.files} onChange={(event) => setFields({ ...fields, files: event.target.value })} placeholder="例如 docs/overview.md" /></label>
+            {business.source_files.length > 0 && <ul>{business.source_files.map((file) => <li key={file.path}>{file.path}{file.available ? "" : " · 已找不到"}</li>)}</ul>}
+            {business.source_files.length === 0 && <p>尚未记录经确认的来源文件。</p>}
+            {business.source_candidates.length > 0 && <details><summary>按名称找到的候选文件 · {business.source_candidates.length}</summary>
+              <ul>{business.source_candidates.map((path) => <li key={path}><code>{path}</code> <button type="button" className="btn" disabled={fields.files.split("\n").includes(path)} onClick={() => setFields((current) => ({ ...current, files: [current.files.trim(), path].filter(Boolean).join("\n") }))}>加入来源</button></li>)}</ul>
+            </details>}
+          </fieldset>
+          {business.partition_origin && <details>
+            <summary>业务划分来源</summary>
+            <p>分析范围 · {business.partition_origin.scope}</p>
+            <ul>{business.partition_origin.evidence.map((item, index) => <li key={index}><code>{item.path}:{item.line}</code> · {item.excerpt}</li>)}</ul>
+            {business.partition_origin.unresolved.length > 0 && <ul>{business.partition_origin.unresolved.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+          </details>}
+          <fieldset disabled={saving}>
+            <legend>标准数据匹配</legend>
+            <label>数据大类<input maxLength={160} value={fields.dataset_category} onChange={(event) => setFields({ ...fields, dataset_category: event.target.value })} placeholder={business.data.category} /></label>
+            <label>数据分支<input maxLength={160} value={fields.dataset_branch} onChange={(event) => setFields({ ...fields, dataset_branch: event.target.value })} placeholder={business.data.branch || "沿用业务范围"} /></label>
+            <p>{business.data.note || (business.data.explicit_mapping ? "按已配置的映射匹配" : business.data.partition_mapping ? "按业务划分标识匹配" : "当前按方案名称匹配")}</p>
+            {business.data.root && <p>标准目录 <code>{business.data.root}</code></p>}
+            {business.data.matches.length === 0 && <p>标准目录没有匹配记录。</p>}
+            {business.data.matches.length > 0 && <details><summary>查看匹配的 {business.data.matches.length} 个数据分支及版本</summary>
+              <ul>{business.data.matches.map((match) => <li key={match.branch}>
+                <b>{match.branch}</b> · {match.count} 组
+                <small>{match.versions.map((item) => `${item.name}（${item.count} 组）`).join("、")}</small>
+              </li>)}</ul>
+            </details>}
+          </fieldset>
+          <details><summary>能力中心已发布 · {business.capabilities.length}</summary>
+            {business.capabilities.length ? <ul>{business.capabilities.map((item) => <li key={item.id}>{item.name} · {item.type}{item.summary && <small>{item.summary}</small>}</li>)}</ul> : <p>暂无已发布能力。</p>}
+          </details>
+        </>}
+      </div>
+      <footer><button type="button" className="btn" disabled={saving} onClick={onClose}>取消</button>
+        <button type="button" className="btn primary" disabled={saving || !business} onClick={save}>{saving ? "保存中…" : "保存上下文"}</button>
+      </footer>
+    </section>
+  </div>;
+}
+
+interface EvidenceLocation {
+  path: string;
+  line: number;
+  excerpt: string;
+}
+
+interface PartitionEvidence extends EvidenceLocation {
+  located: boolean;
+}
+
+interface PartitionOrigin {
+  scope: string;
+  group_key: string;
+  child_key?: string | null;
+  evidence: EvidenceLocation[];
+  unresolved: string[];
+}
+
+interface PartitionChild {
+  key: string;
+  evidence: PartitionEvidence[];
+  dataset_match: boolean;
+}
+
+interface PartitionGroup {
+  key: string;
+  grouping_key: string;
+  rule: string;
+  evidence: PartitionEvidence[];
+  dataset_match: boolean;
+  children: PartitionChild[];
+}
+
+interface PartitionPreview {
+  scope: string;
+  groups: PartitionGroup[];
+  unresolved: string[];
+}
+
+function solutionKey(strategy: StrategyInfo) {
+  const origin = strategy.context.partition_origin;
+  return (strategy.strategy_kind === "main" ? origin?.group_key : origin?.child_key) || strategy.context.solution_key || strategy.name;
+}
+
+function StrategyPartitionPanel({ project, strategies, visible, reference, initialScope, returnToForm, onClose, onUse }: {
+  project: ProjectInfo;
+  strategies: StrategyInfo[];
+  visible: boolean;
+  reference?: StrategyInfo;
+  initialScope?: string;
+  returnToForm?: boolean;
+  onClose: () => void;
+  onUse: (preview: PartitionPreview, group: PartitionGroup, child?: PartitionChild, parentId?: string) => void;
+}) {
+  const [scope, setScope] = useState(initialScope || "");
+  const [preview, setPreview] = useState<PartitionPreview>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const inspect = async () => {
+    setBusy(true);
+    setError("");
+    setPreview(undefined);
+    try {
+      const response = await fetch(`/api/projects/${project.id}/strategy-partition/preview`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+          scope, reference_strategy_id: reference?.id,
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "划分分析失败");
+      setPreview(payload);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "划分分析失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const evidenceLocations = (items: PartitionEvidence[]) => items.map((item, index) => <div key={index}>
+    <small>{item.located ? "已定位" : "证据未核对"} · <code title={item.excerpt}>{item.path}:{item.line}</code></small>
+  </div>);
+
+  return <div className="import-backdrop partition-backdrop" hidden={!visible} onMouseDown={(event) => {
+    if (event.target === event.currentTarget && !busy) onClose();
+  }}>
+    <section className="strategy-editor strategy-history-panel strategy-partition-panel" role="dialog" aria-modal="true" aria-label="预览业务划分">
+      <header><span><b>预览业务划分</b><small>{project.name}</small></span>
+        <button type="button" className="btn" aria-label="关闭划分预览" disabled={busy} onClick={onClose}><X size={16} /></button>
+      </header>
+      <div className="strategy-history-list">
+        {reference && <p>参考主方案 <b>{reference.name}</b>。Codex 沿用它的划分思路，并在目标源码中核对新方案的依据。</p>}
+        <label>分析范围<input value={scope} onChange={(event) => setScope(event.target.value)}
+          placeholder={reference ? "用一句话指定要分析的一个或多个业务、模块或目录" : "例如模型注册模块，或留空检查整个项目"}
+          maxLength={500} disabled={busy} /></label>
+        {!reference && <p>Codex 只读检查项目入口和分派规则。选中已定位的候选可填写新方案。</p>}
+        {busy && <p role="status">正在读取代码和文档…</p>}
+        {error && <p role="alert">{error}</p>}
+        {preview && !preview.groups.length && <p>没有找到能形成分组的项目证据。</p>}
+        {preview && <p>结果范围 · {preview.scope}</p>}
+        {preview?.groups.map((group) => {
+          const existing = strategies.find((item) => item.strategy_kind === "main" && solutionKey(item) === group.key);
+          return <article key={group.key}>
+          <header><b>{group.key}</b><small>{existing ? `已保存为「${existing.name}」` : "新候选大类"} · {group.children.length} 个候选子类</small></header>
+          <p>划分字段 <code>{group.grouping_key}</code> · {group.rule}</p>
+          {evidenceLocations(group.evidence)}
+          {!existing && (group.evidence.some((item) => item.located)
+            ? <button type="button" className="btn partition-use" onClick={() => onUse(preview, group)}>新建主方案</button>
+            : <p>找到来源行后可新建主方案。</p>)}
+          {group.children.length > 0 && <details>
+            <summary>查看子类、代码证据和数据匹配</summary>
+            {!existing && <p>先保存主方案，再添加它的子方案。</p>}
+            <ul>{group.children.map((child) => {
+              const saved = existing && strategies.some((item) => item.strategy_kind === "child" && item.parent_strategy_id === existing.id
+                && solutionKey(item) === child.key);
+              return <li key={child.key}>
+              <b>{child.key}</b> <small>{saved ? "已保存" : "候选"} · {child.dataset_match ? "标准数据同名匹配" : "未查到同名数据"}</small>
+              {evidenceLocations(child.evidence)}
+              {existing && !saved && child.evidence.some((item) => item.located) &&
+                <button type="button" className="btn partition-use" onClick={() => onUse(preview, group, child, existing.id)}>新建子方案</button>}
+            </li>; })}</ul>
+          </details>}
+        </article>; })}
+        {preview?.unresolved.length ? <div><b>待确认</b><ul>{preview.unresolved.map((item, index) => <li key={index}>{item}</li>)}</ul></div> : null}
+      </div>
+      <footer><button type="button" className="btn" onClick={onClose} disabled={busy}>{returnToForm ? "返回新建方案" : "关闭"}</button>
+        <button type="button" className="btn primary" onClick={inspect} disabled={busy || (!!reference && !scope.trim())}>{busy ? "分析中…" : "开始分析"}</button></footer>
+    </section>
+  </div>;
+}
+
+interface ChildFillPreview {
+  version: string;
+  revision: string;
+  grouping_key: string;
+  source_files: string[];
+  missing: { key: string; evidence: EvidenceLocation[] }[];
+  registered_count: number;
+  unlocated: { key: string; name: string }[];
+}
+
+function SolutionChildFillPanel({ strategy, onClose, onEdit, onSave }: {
+  strategy: StrategyInfo;
+  onClose: () => void;
+  onEdit: () => void;
+  onSave: (items: StrategyInfo[], skipped: string[]) => void;
+}) {
+  const batchLimit = 120;
+  const [preview, setPreview] = useState<ChildFillPreview>();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [scanning, setScanning] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [scanVersion, setScanVersion] = useState(0);
+  const route = `/api/strategies/${strategy.id}/children`;
+
+  useEffect(() => {
+    const request = new AbortController();
+    fetch(`${route}/preview`, { signal: request.signal }).then(async (response) => {
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "扫描子方案失败");
+      if (!request.signal.aborted) setPreview(result);
+    }).catch((failure) => {
+      if (!request.signal.aborted) setError(failure instanceof Error ? failure.message : "扫描子方案失败");
+    }).finally(() => { if (!request.signal.aborted) setScanning(false); });
+    return () => request.abort();
+  }, [route, scanVersion]);
+
+  const rescan = () => {
+    setScanning(true);
+    setPreview(undefined);
+    setSelected([]);
+    setError("");
+    setScanVersion((version) => version + 1);
+  };
+
+  const save = async () => {
+    if (!preview || !selected.length || saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      const response = await fetch(`${route}/fill`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version: preview.version, revision: preview.revision, keys: selected }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "补全子方案失败");
+      onSave(result.items, result.skipped);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "补全子方案失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <div className="import-backdrop" onMouseDown={(event) => {
+    if (event.target === event.currentTarget && !saving) onClose();
+  }}>
+    <section className="strategy-editor strategy-history-panel partition-fill-panel" role="dialog" aria-modal="true" aria-label="补全子方案">
+      <header><span><b>补全子方案</b><small>{strategy.name}</small></span>
+        <button type="button" className="btn" disabled={saving} aria-label="关闭补全子方案" onClick={onClose}><X size={16} /></button>
+      </header>
+      <div className="strategy-history-list">
+        {scanning && <p role="status">正在扫描主方案已登记的来源…</p>}
+        {error && <p role="alert">{error}</p>}
+        {preview && <>
+          <p>分组字段 <code>{preview.grouping_key}</code> · {preview.source_files.length} 个来源文件 · {preview.registered_count} 个已登记 · {preview.missing.length} 个可补全</p>
+          <details><summary>查看扫描范围</summary>
+            <ul>{preview.source_files.map((file) => <li key={file}>{file}</li>)}</ul>
+            <p>扫描 Python 文件中的显式字符串比较和静态登记表。</p>
+          </details>
+          {preview.missing.length > 0 ? <>
+            <div className="partition-fill-actions">
+              <button type="button" className="btn" disabled={saving} onClick={() => setSelected(preview.missing.slice(0, batchLimit).map((candidate) => candidate.key))}>
+                {preview.missing.length > batchLimit ? `选择前 ${batchLimit} 项` : "全选"}
+              </button>
+              <button type="button" className="btn" disabled={saving || !selected.length} onClick={() => setSelected([])}>清空选择</button>
+            </div>
+            <ul className="partition-fill-list">{preview.missing.map((candidate) => {
+              const checked = selected.includes(candidate.key);
+              return <li key={candidate.key}>
+                <label>
+                  <input type="checkbox" checked={checked} disabled={saving || (!checked && selected.length >= batchLimit)} onChange={(event) => {
+                    setSelected(event.target.checked ? [...selected, candidate.key] : selected.filter((key) => key !== candidate.key));
+                  }} />
+                  <span><b>{candidate.key}</b><small>{candidate.evidence.map((item) => `${item.path}:${item.line}`).join(" · ")}</small></span>
+                </label>
+              </li>;
+            })}</ul>
+          </> : <p>本次扫描没有发现可补全的子方案。</p>}
+          {preview.unlocated.length > 0 && <details>
+            <summary>{preview.unlocated.length} 个已登记子方案未在本次扫描中定位</summary>
+            <ul>{preview.unlocated.map((item) => <li key={item.key}><code>{item.key}</code> · {item.name}</li>)}</ul>
+          </details>}
+        </>}
+      </div>
+      <footer>
+        {!preview && !scanning && <button type="button" className="btn" onClick={onEdit}>编辑主方案</button>}
+        <button type="button" className="btn" disabled={scanning || saving} onClick={rescan}>重新扫描</button>
+        <button type="button" className="btn primary" disabled={scanning || saving || !selected.length} onClick={save}>
+          {saving ? "正在补全…" : selected.length ? `补全 ${selected.length} 项` : "补全所选"}
+        </button>
+      </footer>
+    </section>
+  </div>;
+}
+
+type OpenSolutionWorkspace = (projectId: string, executionId: string, panel?: "chat" | "run") => void;
+
+function SolutionRunHistory({ strategy, onClose, openWorkspace }: {
+  strategy: StrategyInfo;
+  onClose: () => void;
+  openWorkspace: OpenSolutionWorkspace;
+}) {
+  const limit = 20;
+  const [offset, setOffset] = useState(0);
+  const [items, setItems] = useState<ExecutionInfo[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+
+  useEffect(() => {
+    const request = new AbortController();
+    setState("loading");
+    fetch(`/api/strategies/${strategy.id}/runs?limit=${limit}&offset=${offset}`, { signal: request.signal })
+      .then((response) => {
+        if (!response.ok) throw new Error("运行历史读取失败");
+        return response.json() as Promise<{ items: ExecutionInfo[]; has_more: boolean }>;
+      })
+      .then((payload) => {
+        if (request.signal.aborted) return;
+        setItems(payload.items);
+        setHasMore(payload.has_more);
+        setState("ready");
+      })
+      .catch(() => { if (!request.signal.aborted) setState("error"); });
+    return () => request.abort();
+  }, [strategy.id, offset]);
+
+  return <div className="import-backdrop" onMouseDown={(event) => {
+    if (event.target === event.currentTarget) onClose();
+  }}>
+    <section className="strategy-editor strategy-history-panel solution-run-dialog" role="dialog" aria-modal="true" aria-label="方案运行历史">
+      <header>
+        <span><b>运行历史</b><small>{strategy.name}{strategy.strategy_kind === "main" ? " · 含子方案" : ""}</small></span>
+        <button className="btn" type="button" aria-label="关闭运行历史" onClick={onClose}><X size={16} /></button>
+      </header>
+      <div className="strategy-history-list" aria-busy={state === "loading"}>
+        {state === "loading" && <p role="status">正在读取运行记录…</p>}
+        {state === "error" && <p role="alert">运行历史读取失败，请重新打开后重试。</p>}
+        {state === "ready" && !items.length && <p>还没有关联的任务运行记录。</p>}
+        {state === "ready" && items.map((run) => <article key={run.id} className="solution-run-entry">
+          <div>
+            <b title={run.title}>{executionDisplayTitle(run.title, run)}</b>
+            <small>{run.context?.strategy?.name} · {run.executor_id} · {new Date(run.finished_at || run.created_at).toLocaleString()}</small>
+            {run.context?.metric_result && <p>{run.context.metric_result.passed ? "验收通过" : "验收未通过"} · {run.context.metric_result.detail}</p>}
+            {(run.error || run.handoff_reason) && <p>{run.error || run.handoff_reason}</p>}
+          </div>
+          <span className={`solution-run-status ${run.status}`}>{executionStatusLabels[run.status]}</span>
+          <button type="button" className="btn" onClick={() => openWorkspace(strategy.project_id, run.id, "run")}>查看运行记录</button>
+        </article>)}
+      </div>
+      <footer>
+        {offset > 0 && <button className="btn" type="button" disabled={state === "loading"} onClick={() => setOffset(offset - limit)}>上一页</button>}
+        {hasMore && <button className="btn" type="button" disabled={state !== "ready"} onClick={() => setOffset(offset + limit)}>下一页</button>}
+        <button className="btn" type="button" onClick={onClose}>关闭</button>
+      </footer>
+    </section>
+  </div>;
+}
+
+function SolutionCenter({ projects, activeProjectId: projectId, projectStatus, onSelectProject, openWorkspace, openProjectWorkspace }: ProjectSelection & {
+  openWorkspace: OpenSolutionWorkspace;
+  openProjectWorkspace: () => void;
+}) {
+  const [strategies, setStrategies] = useState<StrategyInfo[]>([]);
+  const [recentRuns, setRecentRuns] = useState<ExecutionInfo[]>([]);
+  const [loadingSolutions, setLoadingSolutions] = useState(Boolean(projectId));
+  const [catalogError, setCatalogError] = useState("");
+  const [query, setQuery] = useState("");
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
   const [historyStrategy, setHistoryStrategy] = useState<StrategyInfo>();
+  const [runHistoryStrategy, setRunHistoryStrategy] = useState<StrategyInfo>();
+  const [contextStrategy, setContextStrategy] = useState<StrategyInfo>();
+  const [editingStrategy, setEditingStrategy] = useState<StrategyInfo>();
+  const [fillStrategy, setFillStrategy] = useState<StrategyInfo>();
+  const [partitionSession, setPartitionSession] = useState<{
+    project: ProjectInfo; reference?: StrategyInfo; initialScope?: string; returnToForm?: boolean;
+  }>();
+  const [referenceId, setReferenceId] = useState("");
+  const [partitionDraft, setPartitionDraft] = useState<{ origin: PartitionOrigin; datasetMatch: boolean }>();
   const [strategyHistory, setStrategyHistory] = useState<StrategyPromptRevision[]>([]);
   const [historyState, setHistoryState] = useState<"loading" | "ready" | "error">("loading");
+  const emptyForm = {
+    name: "", summary: "", prompt: "", executor_id: "codex", permission_mode: "read_only" as "read_only" | "workspace_write",
+    strategy_kind: "main" as "main" | "child" | "special", parent_strategy_id: "", method_summary: "", outputs: "",
+    grouping_key: "", grouping_rule: "", source_files: "", dataset_category: "", dataset_branch: "",
+  };
+  const [form, setForm] = useState(emptyForm);
+
+  useEffect(() => {
+    if (!projectId) return;
+    const request = new AbortController();
+    const projectQuery = `?project_id=${encodeURIComponent(projectId)}`;
+    setCatalogError("");
+    setLoadingSolutions(true);
+    fetch(`/api/strategies${projectQuery}`, { signal: request.signal }).then((response) => {
+      if (!response.ok) throw new Error("方案读取失败");
+      return response.json() as Promise<{ items: StrategyInfo[] }>;
+    }).then((payload) => {
+      if (!request.signal.aborted) setStrategies(payload.items);
+    }).catch(() => { if (!request.signal.aborted) setCatalogError("方案列表读取失败，请重新打开解决方案。"); })
+      .finally(() => { if (!request.signal.aborted) setLoadingSolutions(false); });
+    fetch(`/api/executions${projectQuery}`, { signal: request.signal }).then((response) => {
+      if (!response.ok) throw new Error("运行摘要读取失败");
+      return response.json() as Promise<{ items: ExecutionInfo[] }>;
+    }).then((payload) => {
+      if (!request.signal.aborted) setRecentRuns(payload.items.filter((run) => run.status !== "draft"));
+    }).catch(() => undefined);
+    return () => request.abort();
+  }, [projectId]);
 
   useEffect(() => {
     if (!historyStrategy) return;
@@ -1448,11 +2630,170 @@ function StrategyLibrary({ openWorkspace }: { openWorkspace: (projectId: string,
         setStrategyHistory(payload.items);
         setHistoryState("ready");
       })
-      .catch(() => {
-        if (!request.signal.aborted) setHistoryState("error");
-      });
+      .catch(() => { if (!request.signal.aborted) setHistoryState("error"); });
     return () => request.abort();
   }, [historyStrategy]);
+
+  const activeProject = projects.find((item) => item.id === projectId);
+  const mainStrategies = strategies.filter((item) => item.strategy_kind === "main");
+  const latestRuns = new Map<string, ExecutionInfo>();
+  for (const run of recentRuns) {
+    const reference = run.context?.strategy;
+    if (!reference) continue;
+    for (const id of [reference.id, reference.main_id]) {
+      if (id && !latestRuns.has(id)) latestRuns.set(id, run);
+    }
+  }
+  const search = query.trim().toLowerCase();
+  const matchesQuery = (strategy: StrategyInfo) => `${strategy.name} ${strategy.summary}`.toLowerCase().includes(search);
+  const visibleGroups = mainStrategies.flatMap((strategy) => {
+    const children = strategies.filter((item) => item.parent_strategy_id === strategy.id);
+    const visibleChildren = !search || matchesQuery(strategy) ? children : children.filter(matchesQuery);
+    return !search || matchesQuery(strategy) || visibleChildren.length ? [{ strategy, children, visibleChildren }] : [];
+  });
+
+  const openCreate = (kind: StrategyInfo["strategy_kind"] = "main", parent = "") => {
+    setReferenceId("");
+    setEditingStrategy(undefined);
+    setPartitionDraft(undefined);
+    setForm({ ...emptyForm, strategy_kind: kind, parent_strategy_id: parent });
+    setFeedback(undefined);
+    setOpen(true);
+  };
+
+  const openEdit = (strategy: StrategyInfo) => {
+    const sources = strategy.context.business_sources;
+    setEditingStrategy(strategy);
+    setPartitionDraft(undefined);
+    setFillStrategy(undefined);
+    setFeedback(undefined);
+    setForm({
+      name: strategy.name, summary: strategy.summary, prompt: strategy.prompt, executor_id: strategy.executor_id,
+      permission_mode: strategy.permission_mode, strategy_kind: strategy.strategy_kind,
+      parent_strategy_id: strategy.parent_strategy_id || "", method_summary: strategy.method_summary,
+      outputs: strategy.outputs.join("\n"), grouping_key: sources?.grouping_key || "", grouping_rule: sources?.grouping_rule || "",
+      source_files: sources?.source_files?.join("\n") || "", dataset_category: sources?.dataset_category || "",
+      dataset_branch: sources?.dataset_branch || "",
+    });
+    setOpen(true);
+  };
+
+  const usePartition = (preview: PartitionPreview, group: PartitionGroup, child?: PartitionChild, parentId = "") => {
+    const candidate = child || group;
+    const evidence = candidate.evidence.filter((item) => item.located).map(({ path, line, excerpt }) => ({ path, line, excerpt }));
+    const unlocated = candidate.evidence.filter((item) => !item.located).map((item) => `尚未定位候选依据 ${item.path}:${item.line}`);
+    const origin = {
+      scope: preview.scope, group_key: group.key, child_key: child?.key, evidence,
+      unresolved: [...new Set([...unlocated, ...preview.unresolved])].slice(0, 30),
+    };
+    const fileEvidence = child ? child.evidence : [...group.evidence, ...group.children.flatMap((item) => item.evidence)];
+    if (partitionSession?.returnToForm) setPartitionSession({ ...partitionSession, returnToForm: false });
+    setEditingStrategy(undefined);
+    setPartitionDraft({ origin, datasetMatch: candidate.dataset_match });
+    setForm({
+      ...emptyForm,
+      name: candidate.key,
+      summary: child ? `核对并开发 ${group.key} 下注册为 ${child.key} 的分支。` : `按 ${group.grouping_key} 开发和迭代 ${group.key}。`,
+      executor_id: partitionSession?.reference?.executor_id || emptyForm.executor_id,
+      strategy_kind: child ? "child" : "main",
+      parent_strategy_id: parentId,
+      grouping_key: group.grouping_key,
+      grouping_rule: group.rule,
+      source_files: [...new Set(fileEvidence.filter((item) => item.located).map((item) => item.path))].join("\n"),
+      prompt: [
+        child ? `在 ${group.key} 内按划分规则定位注册键 ${child.key}，将本轮工作限定在这个分支。` : `根据 ${group.grouping_key} 定位 ${group.key} 的项目入口和相关子项。`,
+        "先读取方案来源文件，按当前代码复核划分依据。按 Chat 本轮要求检查、修改或测试，遵循当轮权限。",
+        "记录实际执行的检查、文件依据和待验证项。使用标准数据前核对适用范围与版本。",
+      ].join("\n"),
+      outputs: "文件依据、检查结果、待验证项",
+    });
+    setFeedback(undefined);
+    setOpen(true);
+  };
+
+  async function saveStrategy() {
+    if (!activeProject || !form.name.trim() || !form.prompt.trim() || busy) return;
+    setBusy(true);
+    setFeedback(undefined);
+    try {
+      const { grouping_key, grouping_rule, source_files, dataset_category, dataset_branch, outputs, strategy_kind, parent_strategy_id, ...values } = form;
+      const businessSources = {
+        grouping_key: grouping_key.trim(), grouping_rule: grouping_rule.trim(),
+        source_files: source_files.split("\n").map((line) => line.trim()).filter(Boolean),
+        dataset_category: dataset_category.trim(), dataset_branch: dataset_branch.trim(),
+      };
+      const fields = { ...values, outputs: outputs.split(/[,，\n]/).map((item) => item.trim()).filter(Boolean) };
+      const hasSources = Object.values(businessSources).some((value) => value.length > 0);
+      const body = editingStrategy
+        ? { ...fields, version: editingStrategy.updated_at, business_sources: businessSources }
+        : {
+            ...fields, project_id: projectId, strategy_kind, parent_strategy_id: strategy_kind === "main" ? null : parent_strategy_id,
+            context: {
+              ...activeProject.context,
+              ...(hasSources ? { business_sources: businessSources } : {}),
+              ...(partitionDraft ? { partition_origin: partitionDraft.origin } : {}),
+            },
+          };
+      const response = await fetch(editingStrategy ? `/api/strategies/${editingStrategy.id}` : "/api/strategies", {
+        method: editingStrategy ? "PUT" : "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "方案保存失败");
+      const saved = payload as StrategyInfo;
+      setStrategies((items) => editingStrategy ? items.map((item) => item.id === saved.id ? saved : item) : [saved, ...items]);
+      const parentId = saved.parent_strategy_id;
+      if (parentId) setExpandedGroups((groups) => new Set([...groups, parentId]));
+      setQuery("");
+      setOpen(false);
+      setFeedback({ text: `已保存方案「${saved.name}」` });
+    } catch (error) {
+      setFeedback({ text: error instanceof Error ? error.message : "方案保存失败", error: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function instantiate(strategy: StrategyInfo) {
+    if (busy) return;
+    setBusy(true);
+    setFeedback(undefined);
+    try {
+      const response = await fetch(`/api/strategies/${strategy.id}/instantiate`, { method: "POST" });
+      const payload = await response.json();
+      if (!response.ok || !payload.id) throw new Error(typeof payload.detail === "string" ? payload.detail : "无法打开方案 Chat");
+      openWorkspace(strategy.project_id, payload.id, "chat");
+    } catch (error) {
+      setFeedback({ text: error instanceof Error ? error.message : "无法打开方案 Chat", error: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(strategy: StrategyInfo) {
+    const groupScope = strategy.strategy_kind === "main" ? "及其子方案" : "";
+    if (busy || !window.confirm(`删除方案「${strategy.name}」${groupScope}？已生成的任务记录会保留。`)) return;
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/strategies/${strategy.id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error("方案删除失败");
+      setStrategies((items) => items.filter((item) => item.id !== strategy.id && item.parent_strategy_id !== strategy.id));
+      setFeedback({ text: `已删除方案「${strategy.name}」` });
+    } catch {
+      setFeedback({ text: "方案删除失败", error: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const editorTitle = editingStrategy ? "编辑方案" : "新建开发方案";
+  const reference = mainStrategies.find((strategy) => strategy.id === referenceId);
+
+  const startReferenceAnalysis = () => {
+    if (!activeProject || !reference) return;
+    setPartitionSession({ project: activeProject, reference, initialScope: form.name.trim(), returnToForm: true });
+    setOpen(false);
+  };
 
   const openStrategyHistory = (strategy: StrategyInfo) => {
     setStrategyHistory([]);
@@ -1460,121 +2801,115 @@ function StrategyLibrary({ openWorkspace }: { openWorkspace: (projectId: string,
     setHistoryStrategy(strategy);
   };
 
-  const [projects, setProjects] = useState<ProjectInfo[]>([]);
-  const [strategies, setStrategies] = useState<StrategyInfo[]>([]);
-  const [projectId, setProjectId] = useState("");
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  const [expandedStrategies, setExpandedStrategies] = useState<Set<string>>(new Set());
-  const [strategyTargets, setStrategyTargets] = useState<Record<string, string>>({});
-  const [viewMode, setViewMode] = useState<"map" | "workflow">("workflow");
-  const [workflowExecutions, setWorkflowExecutions] = useState<ExecutionInfo[]>([]);
-  const [workflowStrategyId, setWorkflowStrategyId] = useState("");
-  const [workflowExecutionId, setWorkflowExecutionId] = useState("");
-  const emptyForm = { name: "", summary: "", prompt: "", executor_id: "codex", permission_mode: "read_only" as "read_only" | "workspace_write", strategy_kind: "main" as "main" | "child" | "special", parent_strategy_id: "", method_summary: "", outputs: "" };
-  const [form, setForm] = useState(emptyForm);
-  const loadStrategies = (activeProjectId = projectId) => fetch(`/api/strategies${activeProjectId ? `?project_id=${encodeURIComponent(activeProjectId)}` : ""}`).then(async (response) => {
-    const payload = await response.json().catch(() => ({})) as { items?: StrategyInfo[]; detail?: string };
-    if (!response.ok) throw new Error(payload.detail || "策略读取失败");
-    const items = payload.items || [];
-    setStrategies(items);
-    setWorkflowStrategyId((current) => current && items.some((item) => item.id === current) ? current : items.find((item) => item.strategy_kind === "main")?.id || "");
-  });
-  const loadWorkflowExecutions = (activeProjectId = projectId) => fetch(`/api/executions${activeProjectId ? `?project_id=${encodeURIComponent(activeProjectId)}` : ""}`).then(async (response) => {
-    const payload = await response.json().catch(() => ({})) as { items?: ExecutionInfo[] };
-    setWorkflowExecutions(payload.items || []);
-  });
-  useEffect(() => {
-    fetch("/api/projects").then((response) => response.json()).then((payload: { items: ProjectInfo[] }) => {
-      setProjects(payload.items || []);
-      const first = payload.items?.[0]?.id || "";
-      setProjectId(first);
-      return Promise.all([loadStrategies(first), loadWorkflowExecutions(first)]);
-    }).catch(() => setMessage("策略与项目读取失败"));
-  }, []);
-  async function createStrategy() {
-    if (!projectId || !form.name.trim() || !form.prompt.trim()) return;
-    setBusy(true); setMessage("");
-    const project = projects.find((item) => item.id === projectId);
-    const response = await fetch("/api/strategies", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...form, project_id: projectId, parent_strategy_id: form.strategy_kind === "main" ? null : form.parent_strategy_id, outputs: form.outputs.split(/[,，\n]/).map((item) => item.trim()).filter(Boolean), context: project?.context || { resources: [] } }),
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) { setMessage(payload.detail || "策略保存失败"); setBusy(false); return; }
-    setForm(emptyForm);
-    setOpen(false); setMessage("策略已保存，可随时再次生成任务"); await loadStrategies(projectId); setBusy(false);
-  }
-  async function instantiate(strategy: StrategyInfo) {
-    setBusy(true); setMessage("正在把策略带入新 Chat...");
-    const response = await fetch(`/api/strategies/${strategy.id}/instantiate`, { method: "POST" });
-    const payload = await response.json().catch(() => ({})) as { id?: string; detail?: string };
-    if (!response.ok || !payload.id) { setMessage(payload.detail || "优化任务生成失败"); setBusy(false); return; }
-    setMessage(`已打开策略 Chat：${strategy.name}，等待补充本轮具体任务`); setBusy(false); openWorkspace(strategy.project_id, payload.id);
-  }
-  async function remove(strategy: StrategyInfo) {
-    if (!window.confirm(`确定删除策略“${strategy.name}”？已生成的任务记录不会删除。`)) return;
-    await fetch(`/api/strategies/${strategy.id}`, { method: "DELETE" });
-    await loadStrategies(projectId);
-  }
-  async function removeProject() {
-    if (!activeProject) return;
-    if (!window.confirm(`从 VisPraxis 移除项目“${activeProject.name}”？该项目的策略、Chat 任务和本地执行日志会一并删除，但不会删除项目源代码。`)) return;
-    setBusy(true); setMessage("");
-    const response = await fetch(`/api/projects/${activeProject.id}`, { method: "DELETE" });
-    const payload = await response.json().catch(() => ({})) as { detail?: string };
-    if (!response.ok) { setMessage(payload.detail || "项目移除失败"); setBusy(false); return; }
-    const remaining = projects.filter((item) => item.id !== activeProject.id);
-    const nextId = remaining[0]?.id || "";
-    setProjects(remaining);
-    setProjectId(nextId);
-    setStrategies([]);
-    setExpandedStrategies(new Set());
-    if (nextId) await loadStrategies(nextId);
-    setMessage(`已移除项目“${activeProject.name}”，项目源代码未受影响`);
-    setBusy(false);
-  }
-  const activeProject = projects.find((item) => item.id === projectId);
-  const mainStrategies = strategies.filter((item) => item.strategy_kind === "main");
-  const childStrategies = strategies.filter((item) => item.strategy_kind === "child");
-  const specialStrategies = strategies.filter((item) => item.strategy_kind === "special");
-  const workflowMain = mainStrategies.find((item) => item.id === workflowStrategyId) || mainStrategies[0];
-  const workflowChildren = workflowMain ? strategies.filter((item) => item.parent_strategy_id === workflowMain.id) : [];
-  const workflowRuns = workflowMain ? workflowExecutions.filter((item) => item.context?.strategy?.main_id === workflowMain.id || item.context?.strategy?.id === workflowMain.id) : [];
-  const latestWorkflowRun = workflowRuns.find((item) => item.id === workflowExecutionId) || workflowRuns[0];
-  const openCreate = (kind: "main" | "child" | "special" = "main", parent = "") => { setForm({ ...emptyForm, strategy_kind: kind, parent_strategy_id: parent }); setOpen(true); };
-  const strategyNode = (strategy: StrategyInfo) => <article className={`strategy-node ${strategy.strategy_kind}`} key={strategy.id}>
-    <header><i>{strategy.strategy_kind === "special" ? <WandSparkles size={16} /> : <GitBranch size={16} />}</i><span><small>{strategy.strategy_kind === "special" ? "特殊情况" : "question 小类"}</small><h4>{strategy.name}</h4></span><button title="删除策略" onClick={() => remove(strategy)}><Trash2 size={12} /></button></header>
-    <p>{strategy.summary || strategy.prompt}</p>
-    <dl><div><dt>当前处理</dt><dd>{strategy.method_summary || "待执行时结合项目分析"}</dd></div><div><dt>关联数据</dt><dd>{strategy.context?.resources?.[0]?.summary || "尚未匹配"}</dd></div></dl>
-    <footer><span>{strategy.executor_id} · 记忆 {strategy.learnings?.length || 0}</span><button type="button" onClick={() => openStrategyHistory(strategy)}>变更记录</button><button disabled={busy} onClick={() => instantiate(strategy)}><Send size={11} />进入 Chat</button></footer>
-  </article>;
-  return <div className={`strategy-page ${viewMode}-mode`}>
-    <section className="strategy-hero"><div><small>PROJECT STRATEGY WORKFLOW</small><h2>{viewMode === "workflow" ? "项目 Workflow" : "项目解决方案"}</h2><p>{viewMode === "workflow" ? "从策略入口追踪到 Chat 任务、Agent 执行、验证产出与策略沉淀；节点只呈现关键状态，细节按需展开。" : "按项目自身的业务大类与 question 小类呈现代码、标准数据、当前处理方式和产出；技术方法只是节点属性，不改变项目分类边界。"}</p></div><div className="strategy-view-actions"><span><button className={viewMode === "workflow" ? "active" : ""} onClick={() => setViewMode("workflow")}><Workflow size={13} />Workflow</button><button className={viewMode === "map" ? "active" : ""} onClick={() => setViewMode("map")}><GitBranch size={13} />策略地图</button></span><button className="btn primary" onClick={() => openCreate()}><Plus size={14} />创建业务大类</button></div></section>
-    <section className="strategy-toolbar"><label><FolderTree size={14} /><span>当前项目</span><select value={projectId} onChange={(event) => { setProjectId(event.target.value); setStrategies([]); setWorkflowExecutions([]); setWorkflowExecutionId(""); Promise.all([loadStrategies(event.target.value), loadWorkflowExecutions(event.target.value)]); }}>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select></label><span>{activeProject?.path || "尚未配置项目"}</span>{activeProject && <button className="strategy-project-remove" title="移除当前项目" disabled={busy} onClick={removeProject}><Trash2 size={13} />移除项目</button>}</section>
-    <section className="strategy-overview"><article><strong>{mainStrategies.length}</strong><span>业务大类</span></article><article><strong>{childStrategies.length}</strong><span>question 小类</span></article><article><strong>{specialStrategies.length}</strong><span>特殊情况</span></article><article><strong>{strategies.filter((item) => item.context?.resources?.length).length}</strong><span>已匹配数据</span></article></section>
-    {message && <div className="strategy-message"><CircleCheck size={14} />{message}</div>}
-    {viewMode === "workflow" && workflowMain && <section className="project-workflow-board">
-      <aside className="workflow-runs"><header><span><Activity size={15} /><b>流程实例</b></span><small>{workflowRuns.length} 次运行</small></header><label><small>业务流程</small><select value={workflowMain.id} onChange={(event) => { setWorkflowStrategyId(event.target.value); setWorkflowExecutionId(""); }}>{mainStrategies.map((strategy) => <option value={strategy.id} key={strategy.id}>{strategy.name}</option>)}</select></label><div>{workflowRuns.slice(0, 8).map((run) => <button className={latestWorkflowRun?.id === run.id ? "active" : ""} onClick={() => setWorkflowExecutionId(run.id)} key={run.id}><i className={run.status} /><span><b>{executionDisplayTitle(run.title, run)}</b><small>{run.executor_id} · {run.status}</small></span><ChevronRight size={12} /></button>)}{workflowRuns.length === 0 && <p>还没有运行实例。先从 Chat 描述具体任务，或把当前策略带入 Chat。</p>}</div><button className="workflow-new-run" onClick={() => instantiate(workflowMain)}><Plus size={12} />新建流程实例</button></aside>
-      <div className="workflow-canvas"><header><span><small>执行流程 · {activeProject?.name}</small><h3>{workflowMain.name}</h3></span><div><em className={latestWorkflowRun?.status || "idle"}>{latestWorkflowRun?.status || "未运行"}</em><button onClick={() => instantiate(workflowMain)}><Send size={12} />带入 Chat</button></div></header>
-        <div className={`workflow-diagram status-${latestWorkflowRun?.status || "idle"}`}>
-          <div className="workflow-live-status"><i /><span><small>当前流转</small><b>{!latestWorkflowRun ? "等待任务触发" : latestWorkflowRun.status === "draft" ? "等待补充任务并授权" : ["queued", "starting", "running", "stopping"].includes(latestWorkflowRun.status) ? "Agent 正在执行" : latestWorkflowRun.status === "completed" ? "执行完成，等待决策沉淀" : "执行异常，等待调整或人工介入"}</b></span></div>
-          <section className="workflow-lane trigger-lane"><header><span>触发</span><small>任务从哪里开始</small></header><div className="workflow-trigger-stack"><article className={`flow-node compact ${latestWorkflowRun ? "done" : "active"}`}><i><Send size={14} /></i><span><small>人工触发</small><b>Chat 任务指令</b><p>{latestWorkflowRun ? executionDisplayTitle(latestWorkflowRun.title, latestWorkflowRun) : "描述问题、新数据与目标"}</p></span></article><article className="flow-node compact muted"><i><Radio size={14} /></i><span><small>自动触发 · 待接入</small><b>监控 / Webhook</b><p>通过率、数据变化或外部告警</p></span></article></div><em className="flow-down"><ArrowRight size={17} /></em></section>
-          <section className="workflow-lane plan-lane"><header><span>规划与装配</span><small>AI 根据项目状态形成执行契约</small></header><div className="flow-row"><article className={`flow-node ${latestWorkflowRun ? "done" : ""}`}><i><GitBranch size={15} /></i><span><small>策略匹配</small><b>{workflowMain.name}</b><p>{workflowChildren.length} 个可匹配小类 · 不改变项目分类边界</p></span></article><em><ArrowRight size={17} /></em><article className={`flow-node ${latestWorkflowRun ? "done" : ""}`}><i><Database size={15} /></i><span><small>上下文装配</small><b>代码 + 标准数据 + 记忆</b><p>{latestWorkflowRun?.context?.resources?.length || 0} 项任务资源 · Agent 按需调用能力</p></span></article><em><ArrowRight size={17} /></em><article className={`flow-node ${latestWorkflowRun ? latestWorkflowRun.status === "draft" ? "active" : "done" : ""}`}><i><FileCheck2 size={15} /></i><span><small>执行契约</small><b>{latestWorkflowRun ? "任务边界已形成" : "等待具体任务"}</b><p>目标、证据、权限、验证方式与预期产出</p></span></article></div><em className="flow-down"><ArrowRight size={17} /></em></section>
-          <section className="workflow-lane execute-lane"><header><span>执行与验证</span><small>执行器产出证据，评价结果决定后续路径</small></header><div className="flow-row execution-row"><article className={`flow-node ${latestWorkflowRun?.status === "completed" ? "done" : latestWorkflowRun?.status || "idle"}`}><i><Bot size={15} /></i><span><small>Agent 执行</small><b>{latestWorkflowRun ? `${latestWorkflowRun.executor_id} · ${latestWorkflowRun.status}` : "尚未执行"}</b><p>{latestWorkflowRun?.permission_mode === "workspace_write" ? "允许在项目工作区落地修改" : "只读分析或等待授权"}</p></span></article><em><ArrowRight size={17} /></em><article className={`flow-node ${latestWorkflowRun?.status === "completed" ? "done" : ["failed", "cancelled", "interrupted"].includes(latestWorkflowRun?.status || "") ? "failed" : ""}`}><i><TestTube2 size={15} /></i><span><small>验证产出</small><b>{latestWorkflowRun?.status === "completed" ? "已生成验证证据" : "等待测试与结果"}</b><p>代码差异、参数、测试结果、结论与执行日志</p></span></article><em><ArrowRight size={17} /></em><article className={`flow-decision ${latestWorkflowRun?.status === "completed" ? "active" : ""}`}><span>结果<br />有效？</span></article></div></section>
-          <section className="workflow-outcomes"><article className={`flow-outcome success ${latestWorkflowRun?.decision_status === "accepted" ? "active" : ""}`}><i><CircleCheck size={15} /></i><span><small>有效</small><b>沉淀策略与任务记忆</b><p>{workflowMain.learnings?.length || 0} 条记忆 · 保留版本快照与产出</p></span></article><article className={`flow-outcome retry ${latestWorkflowRun?.decision_status === "rejected" ? "active" : ""}`}><i><RefreshCw size={15} /></i><span><small>无效 / 证据不足</small><b>调整方案并重试</b><p>回到规划装配，不覆盖已有策略版本</p></span></article><article className="flow-outcome manual"><i><CircleAlert size={15} /></i><span><small>缺少数据或权限</small><b>请求人工介入</b><p>补充标准数据、授权或业务判断后继续</p></span></article></section>
-        </div>
-        <footer><span><Archive size={13} />Workflow 展示任务生命周期；业务分组在解决方案中管理</span>{latestWorkflowRun && <button onClick={() => openWorkspace(workflowMain.project_id, latestWorkflowRun.id)}>打开当前实例<ArrowRight size={11} /></button>}</footer>
+  const solutionRow = (strategy: StrategyInfo, groupDetails?: React.ReactNode) => {
+    const run = latestRuns.get(strategy.id);
+    const metric = run?.context?.metric_result;
+    return <div className={`solution-row ${strategy.strategy_kind === "main" ? "solution-main-row" : ""}`} key={strategy.id}>
+      <div className="solution-row-description">
+        <h3 title={strategy.name}>{strategy.name}</h3>
+        {strategy.summary && <p>{strategy.summary}</p>}
+        {run && <span className="solution-recent-run">
+          {run.context?.strategy?.id === strategy.id ? "最近运行" : "最近子方案运行"} · {metric ? (metric.passed ? "验收通过" : "验收未通过") : executionStatusLabels[run.status]}
+        </span>}
+        {groupDetails}
       </div>
-    </section>}
-    <div className="strategy-workflows">{mainStrategies.map((strategy) => { const children = strategies.filter((item) => item.parent_strategy_id === strategy.id && item.strategy_kind === "child"); const specials = strategies.filter((item) => item.parent_strategy_id === strategy.id && item.strategy_kind === "special"); const expanded = expandedStrategies.has(strategy.id); const nodes = [...children, ...specials]; const visibleNodes = expanded ? nodes : nodes.slice(0, 6); const targetId = strategyTargets[strategy.id] || strategy.id; const target = strategies.find((item) => item.id === targetId) || strategy; return <section className="strategy-workflow" key={strategy.id}><article className="strategy-main-node"><header><i><Workflow size={19} /></i><span><small>业务大类 · {strategy.executor_id}</small><h3>{strategy.name}</h3></span><button title="删除业务大类及其 question" onClick={() => remove(strategy)}><Trash2 size={13} /></button></header><p>{strategy.summary || "项目中的稳定业务边界"}</p><div><span><b>当前处理</b>{strategy.method_summary || "由项目实现与执行结果动态归纳"}</span><span><b>主要产出</b>{strategy.outputs?.length ? strategy.outputs.join(" · ") : "尚未定义"}</span></div><footer><button type="button" onClick={() => openStrategyHistory(strategy)}>变更记录</button><span><Database size={12} />{strategy.context?.resources?.filter((item) => item.kind !== "capability").length || 0} 数据</span><span><Boxes size={12} />{strategy.context?.resources?.filter((item) => item.kind === "capability").length || 0} 能力</span><button onClick={() => openCreate("child", strategy.id)}><Plus size={11} />question</button><button onClick={() => openCreate("special", strategy.id)}><Sparkles size={11} />特殊情况</button><label className="strategy-run-target"><span>优化目标</span><select value={targetId} onChange={(event) => setStrategyTargets((current) => ({ ...current, [strategy.id]: event.target.value }))}><option value={strategy.id}>整个 {strategy.name}</option>{children.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}{specials.map((item) => <option value={item.id} key={item.id}>特殊：{item.name}</option>)}</select></label><button className="run" disabled={busy} onClick={() => instantiate(target)}><Play size={11} />发起优化</button></footer></article><div className="strategy-branches"><header><span>question {children.length}</span><span>特殊情况 {specials.length}</span>{nodes.length > 6 && <button onClick={() => setExpandedStrategies((current) => { const next = new Set(current); if (expanded) next.delete(strategy.id); else next.add(strategy.id); return next; })}>{expanded ? "收起" : `展开全部 ${nodes.length}`}</button>}</header>{nodes.length ? <div>{visibleNodes.map(strategyNode)}</div> : <p>尚未识别小类；应按项目中的业务标识、question 或 Handler 边界继续分析。</p>}</div></section>; })}{!mainStrategies.length && <section className="strategy-empty"><Workflow size={24} /><b>当前项目还没有业务策略</b><span>先识别项目自身的大类，再从 question、Handler 或配置中提取小类。</span><button className="btn primary" onClick={() => openCreate()}><Plus size={13} />创建第一个大类</button></section>}</div>
+      <div className="solution-row-actions">
+        <button type="button" className="btn primary" disabled={busy} onClick={() => instantiate(strategy)}><Send size={13} />打开 Chat</button>
+        <button type="button" className="btn" onClick={() => setRunHistoryStrategy(strategy)}><Activity size={13} />运行历史</button>
+        <details className="solution-more">
+          <summary>更多</summary>
+          <div>
+            <button className="btn" type="button" onClick={() => openEdit(strategy)}>编辑方案</button>
+            <button className="btn" type="button" onClick={() => setContextStrategy(strategy)}>方案上下文</button>
+            <button className="btn" type="button" onClick={() => openStrategyHistory(strategy)}>变更记录</button>
+            {strategy.strategy_kind === "main" && <>
+              <button className="btn" type="button" onClick={() => setFillStrategy(strategy)}>补全子方案</button>
+              <button className="btn" type="button" onClick={() => openCreate("child", strategy.id)}>添加子方案</button>
+              <button className="btn" type="button" onClick={() => openCreate("special", strategy.id)}>添加特殊情况</button>
+            </>}
+            <button className="btn solution-delete" type="button" disabled={busy} onClick={() => remove(strategy)}>删除方案</button>
+          </div>
+        </details>
+      </div>
+    </div>;
+  };
+
+  return <div className="strategy-page solution-center">
+    <header className="solution-center-header">
+      <h2>解决方案</h2>
+      <div className="solution-header-actions">
+        <button type="button" className="btn" disabled={!activeProject || busy || loadingSolutions || !!catalogError}
+          onClick={() => { if (activeProject) setPartitionSession({ project: activeProject }); }}>预览业务划分</button>
+        <button type="button" className="btn primary" disabled={!activeProject || busy || loadingSolutions || !!catalogError} onClick={() => openCreate()}><Plus size={14} />新建方案</button>
+      </div>
+    </header>
+    <section className="solution-center-toolbar" aria-label="项目与方案筛选">
+      <label><FolderTree size={14} /><span>当前项目</span>
+        <select aria-label="当前项目" title={activeProject?.path} value={projectId} disabled={busy || projectStatus !== "ready" || !projects.length} onChange={(event) => onSelectProject(event.target.value)}>
+          {!projects.length && <option value="">{projectStatus === "loading" ? "正在读取项目" : projectStatus === "error" ? "项目读取失败" : "尚未导入项目"}</option>}
+          {projects.map((project) => <option key={project.id} value={project.id} title={project.path}>{project.name}</option>)}
+        </select>
+      </label>
+      {activeProject && <label className="solution-search"><Search size={14} /><input aria-label="搜索方案" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索方案或子方案" /></label>}
+    </section>
+    {(projectStatus === "error" || catalogError) && <p className="solution-feedback error" role="alert">{catalogError || "项目列表读取失败"}</p>}
+    {feedback && !open && <p className={`solution-feedback${feedback.error ? " error" : ""}`} role={feedback.error ? "alert" : "status"}>{feedback.text}</p>}
+    {(projectStatus === "loading" || loadingSolutions) && <p className="solution-empty" role="status">正在读取项目方案…</p>}
+    {projectStatus === "ready" && !loadingSolutions && !catalogError && (
+      <div className="solution-list">
+        {!activeProject && <div className="solution-empty">导入本地项目后可以新建方案。 <button type="button" className="btn" onClick={openProjectWorkspace}>前往工作台</button></div>}
+        {activeProject && !mainStrategies.length && <p className="solution-empty">「{activeProject.name}」还没有方案，可以直接新建或预览业务划分。</p>}
+        {!!mainStrategies.length && !visibleGroups.length && <p className="solution-empty">没有匹配的方案。</p>}
+        {visibleGroups.map(({ strategy, children, visibleChildren }) => {
+          const expanded = expandedGroups.has(strategy.id) || Boolean(search);
+          return <section className="solution-group" key={strategy.id}>
+            {solutionRow(strategy, children.length > 0 && <button
+              className="solution-expand" type="button" disabled={Boolean(search)} aria-expanded={expanded}
+              aria-controls={`solution-children-${strategy.id}`}
+              onClick={() => setExpandedGroups((groups) => {
+                const updated = new Set(groups);
+                if (updated.has(strategy.id)) updated.delete(strategy.id);
+                else updated.add(strategy.id);
+                return updated;
+              })}
+            ><ChevronRight size={13} />{search ? `${visibleChildren.length} 个匹配子方案` : `${expanded ? "收起" : "展开"} ${children.length} 个子方案`}</button>)}
+            <div className="solution-children" id={`solution-children-${strategy.id}`} hidden={!expanded}>
+              {expanded && visibleChildren.map((child) => solutionRow(child))}
+            </div>
+          </section>;
+        })}
+      </div>
+    )}
+    {runHistoryStrategy && <SolutionRunHistory key={runHistoryStrategy.id} strategy={runHistoryStrategy}
+      onClose={() => setRunHistoryStrategy(undefined)} openWorkspace={openWorkspace} />}
+    {partitionSession && <StrategyPartitionPanel {...partitionSession} strategies={strategies} visible={!open}
+      onClose={() => {
+        if (partitionSession.returnToForm) setOpen(true);
+        setPartitionSession(undefined);
+      }} onUse={usePartition} />}
+    {fillStrategy && <SolutionChildFillPanel key={fillStrategy.id} strategy={fillStrategy}
+      onClose={() => setFillStrategy(undefined)} onEdit={() => openEdit(fillStrategy)}
+      onSave={(items, skipped) => {
+        const inserted = new Set(items.map((item) => item.id));
+        setStrategies((current) => [...items, ...current.filter((item) => !inserted.has(item.id))]);
+        setExpandedGroups((current) => new Set([...current, fillStrategy.id]));
+        setQuery("");
+        setFillStrategy(undefined);
+        setFeedback({ text: `已补全 ${items.length} 个子方案${skipped.length ? `，${skipped.length} 个已存在` : ""}` });
+      }} />}
+    {contextStrategy && <SolutionContextPanel key={contextStrategy.id} strategy={contextStrategy}
+      onClose={() => setContextStrategy(undefined)}
+      onSave={(updated) => {
+        setStrategies((items) => items.map((item) => item.id === updated.id ? updated : item));
+        setContextStrategy(undefined);
+        setFeedback({ text: "已保存方案上下文，下次打开新 Chat 时会载入。" });
+      }} />}
     {historyStrategy && <div className="import-backdrop" onMouseDown={(event) => {
       if (event.target === event.currentTarget) setHistoryStrategy(undefined);
     }}>
-      <section className="strategy-editor strategy-history-panel" role="dialog" aria-modal="true" aria-label="策略变更记录">
-        <header><span><b>策略变更记录</b><small>{historyStrategy.name}</small></span>
-          <button type="button" className="btn" aria-label="关闭策略变更记录" onClick={() => setHistoryStrategy(undefined)}><X size={16} /></button>
+      <section className="strategy-editor strategy-history-panel" role="dialog" aria-modal="true" aria-label="方案变更记录">
+        <header><span><b>方案变更记录</b><small>{historyStrategy.name}</small></span>
+          <button type="button" className="btn" aria-label="关闭方案变更记录" onClick={() => setHistoryStrategy(undefined)}><X size={16} /></button>
         </header>
         <div className="strategy-history-list">
           {historyState === "loading" && <p role="status">正在加载变更记录…</p>}
@@ -1591,18 +2926,90 @@ function StrategyLibrary({ openWorkspace }: { openWorkspace: (projectId: string,
         </div>
       </section>
     </div>}
-    {open && <div className="import-backdrop" onMouseDown={() => setOpen(false)}><section className="strategy-editor" onMouseDown={(event) => event.stopPropagation()}><header><span><small>新建稳定执行配方</small><h2>创建策略</h2><p>先固化必要信息；每次运行前仍可在工作台调整任务草稿。</p></span><button onClick={() => setOpen(false)}><X size={16} /></button></header><div>
-      <label><span>策略类型</span><select value={form.strategy_kind} onChange={(event) => setForm((current) => ({ ...current, strategy_kind: event.target.value as "main" | "child" | "special", parent_strategy_id: event.target.value === "main" ? "" : current.parent_strategy_id }))}><option value="main">主策略</option><option value="child">子策略</option><option value="special">特殊策略</option></select></label>
-      {form.strategy_kind !== "main" && <label><span>所属主策略</span><select value={form.parent_strategy_id} onChange={(event) => setForm((current) => ({ ...current, parent_strategy_id: event.target.value }))}><option value="">请选择</option>{mainStrategies.map((strategy) => <option value={strategy.id} key={strategy.id}>{strategy.name}</option>)}</select></label>}
-      <label><span>策略名称</span><input value={form.name} onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} placeholder="例如：geometry / question 名称" /></label>
-      <label><span>管理说明（可选）</span><input value={form.summary} onChange={(event) => setForm((current) => ({ ...current, summary: event.target.value }))} placeholder="说明适用场景，便于后续查找" /></label>
-      <label className="wide"><span>优化方法</span><input value={form.method_summary} onChange={(event) => setForm((current) => ({ ...current, method_summary: event.target.value }))} placeholder="例如：样本分析 → 参数调优 → 回归测试；失败时转模型方案" /></label>
-      <label className="wide"><span>预期产出</span><input value={form.outputs} onChange={(event) => setForm((current) => ({ ...current, outputs: event.target.value }))} placeholder="代码参数、测试报告、训练数据（逗号分隔）" /></label>
-      <label className="wide"><span>核心流程</span><textarea rows={8} value={form.prompt} onChange={(event) => setForm((current) => ({ ...current, prompt: event.target.value }))} placeholder="描述需要反复执行的步骤、判断依据、测试方式与预期产出。" /></label>
-      <label><span>默认执行器</span><select value={form.executor_id} onChange={(event) => setForm((current) => ({ ...current, executor_id: event.target.value }))}><option value="codex">Codex CLI</option><option value="claude">Claude Code</option></select></label>
-      <label><span>默认权限</span><select value={form.permission_mode} onChange={(event) => setForm((current) => ({ ...current, permission_mode: event.target.value as "read_only" | "workspace_write" }))}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></label>
-      <aside><Database size={14} /><span><b>自动继承项目默认资源</b><small>{activeProject?.context?.resources?.length || 0} 项数据或能力引用；生成草稿后仍可单独调整。</small></span></aside>
-    </div><footer><button className="btn" onClick={() => setOpen(false)}>取消</button><button className="btn primary" disabled={busy || !form.name.trim() || !form.prompt.trim() || (form.strategy_kind !== "main" && !form.parent_strategy_id)} onClick={createStrategy}>{busy ? "保存中..." : "保存策略"}</button></footer></section></div>}
+    {open && <div className="import-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !busy) setOpen(false);
+    }}>
+      <section className="strategy-editor" role="dialog" aria-modal="true" aria-label={editorTitle}>
+        <header><h2>{editorTitle}</h2><button type="button" disabled={busy} aria-label="关闭" onClick={() => setOpen(false)}><X size={16} /></button></header>
+        <div>
+          {!editingStrategy && !partitionDraft && form.strategy_kind === "main" && mainStrategies.length > 0 && <div className="solution-reference">
+            <label><span>参考已有主方案（可选）</span>
+              <small className="solution-field-hint">沿用划分思路和默认执行器。新方案的来源、登记键和规则要用目标源码重新核对。</small>
+              <select value={referenceId} disabled={busy} onChange={(event) => setReferenceId(event.target.value)}>
+                <option value="">选择参考方案</option>
+                {mainStrategies.map((strategy) => <option key={strategy.id} value={strategy.id}>{strategy.name}</option>)}
+              </select>
+            </label>
+            <button type="button" className="btn" disabled={busy || !reference} onClick={startReferenceAnalysis}>用 Codex 分析</button>
+          </div>}
+          {partitionDraft && <details className="solution-editor-extra">
+            <summary>来自业务划分 · {partitionDraft.origin.child_key || partitionDraft.origin.group_key}</summary>
+            <p>分析范围 · {partitionDraft.origin.scope} · {partitionDraft.datasetMatch ? "标准数据同名匹配" : "未查到同名数据"}</p>
+            <ul>{partitionDraft.origin.evidence.map((item, index) => <li key={index}><code>{item.path}:{item.line}</code> · {item.excerpt}</li>)}</ul>
+            {partitionDraft.origin.unresolved.length > 0 && <ul>{partitionDraft.origin.unresolved.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+          </details>}
+          <label><span>方案类型</span>
+            <small className="solution-field-hint">主方案对应业务大类，子方案对应具体登记键，特殊情况用于记录例外。</small>
+            <select value={form.strategy_kind} disabled={!!partitionDraft || !!editingStrategy} onChange={(event) => setForm({ ...form, strategy_kind: event.target.value as StrategyInfo["strategy_kind"], parent_strategy_id: event.target.value === "main" ? "" : form.parent_strategy_id })}>
+            <option value="main">主方案</option><option value="child">子方案</option><option value="special">特殊情况</option>
+          </select></label>
+          {form.strategy_kind !== "main" && <label><span>所属主方案</span>
+            <small className="solution-field-hint">选择业务归属。子方案会继承主方案的公共来源和划分规则。</small>
+            <select value={form.parent_strategy_id} disabled={!!partitionDraft || !!editingStrategy} onChange={(event) => setForm({ ...form, parent_strategy_id: event.target.value })}>
+            <option value="">请选择</option>{mainStrategies.map((strategy) => <option value={strategy.id} key={strategy.id}>{strategy.name}</option>)}
+          </select></label>}
+          <label><span>方案名称</span>
+            <small className="solution-field-hint">在列表和 Chat 中显示。来自业务划分的方案会另存原始登记键。</small>
+            <input value={form.name} maxLength={160} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
+          <label><span>用途（可选）</span>
+            <small className="solution-field-hint">用一句话说明要解决的问题或适用场景。</small>
+            <input value={form.summary} onChange={(event) => setForm({ ...form, summary: event.target.value })} placeholder="例如：检查图像预处理的回归" /></label>
+          <label className="wide"><span>执行说明</span>
+            <small className="solution-field-hint">提供给从方案打开的 Chat。写清工作范围、检查方法和交付要求。</small>
+            <textarea rows={6} value={form.prompt} onChange={(event) => setForm({ ...form, prompt: event.target.value })} placeholder="记录文件入口、验证方式和注意事项" /></label>
+          <label className="wide"><span>来源文件（可选）</span>
+            <small className="solution-field-hint">填写项目相对路径，每行一个，最多 30 个。补全子方案时扫描其中的 Python 文件。</small>
+            <textarea rows={2} value={form.source_files} onChange={(event) => setForm({ ...form, source_files: event.target.value })} placeholder="例如 README.md 或 docs/development.md" /></label>
+          <label><span>默认执行器</span>
+            <small className="solution-field-hint">打开方案的 Chat 时默认使用的 CLI，可在工作台切换。</small>
+            <select value={form.executor_id} onChange={(event) => setForm({ ...form, executor_id: event.target.value })}>
+            {form.executor_id !== "codex" && form.executor_id !== "claude" && <option value={form.executor_id}>{form.executor_id}</option>}
+            <option value="codex">Codex CLI</option><option value="claude">Claude Code</option>
+          </select></label>
+          <label><span>默认权限</span>
+            <small className="solution-field-hint">只读用于检查。允许修改时，新 Chat 可写入当前项目工作区。</small>
+            <select value={form.permission_mode} onChange={(event) => setForm({ ...form, permission_mode: event.target.value as StrategyInfo["permission_mode"] })}><option value="read_only">只读分析</option><option value="workspace_write">允许修改</option></select></label>
+          <details className="solution-editor-extra" open={partitionDraft || editingStrategy ? true : undefined}>
+            <summary>划分与产出</summary>
+            <label><span>分组字段</span>
+              <small className="solution-field-hint">项目里实际区分子方案的字段，通常在主方案统一设置。</small>
+              <input maxLength={80} value={form.grouping_key} onChange={(event) => setForm({ ...form, grouping_key: event.target.value })} placeholder="例如 question 或 model" /></label>
+            <label><span>划分规则</span>
+              <small className="solution-field-hint">写明去哪里取原始键，以及同一个键跨文件出现时如何归并。</small>
+              <textarea maxLength={2000} rows={2} value={form.grouping_rule} onChange={(event) => setForm({ ...form, grouping_rule: event.target.value })} /></label>
+            {editingStrategy && <>
+              <label><span>数据大类（可选）</span>
+                <small className="solution-field-hint">标准数据目录的大类名。留空时按主方案的业务键匹配。</small>
+                <input maxLength={160} value={form.dataset_category} onChange={(event) => setForm({ ...form, dataset_category: event.target.value })} /></label>
+              <label><span>数据分支（可选）</span>
+                <small className="solution-field-hint">标准数据目录的分支名。留空时按子方案的登记键匹配。</small>
+                <input maxLength={160} value={form.dataset_branch} onChange={(event) => setForm({ ...form, dataset_branch: event.target.value })} /></label>
+            </>}
+            <label><span>方法摘要（可选）</span>
+              <small className="solution-field-hint">简记已知的处理方法，方便以后复用。</small>
+              <input value={form.method_summary} onChange={(event) => setForm({ ...form, method_summary: event.target.value })} /></label>
+            <label><span>预期产出（可选）</span>
+              <small className="solution-field-hint">要交付的文件、结果或报告名称，多项用逗号分隔。</small>
+              <input value={form.outputs} onChange={(event) => setForm({ ...form, outputs: event.target.value })} placeholder="例如检查结果、证据清单" /></label>
+          </details>
+          {feedback?.error && <p role="alert" className="solution-feedback error">{feedback.text}</p>}
+        </div>
+        <footer>
+          <button className="btn" disabled={busy} onClick={() => setOpen(false)}>{partitionDraft ? "返回预览" : "取消"}</button>
+          <button className="btn primary" disabled={busy || !form.name.trim() || !form.prompt.trim() || (form.strategy_kind !== "main" && !form.parent_strategy_id)} onClick={saveStrategy}>{busy ? "保存中…" : "保存方案"}</button>
+        </footer>
+      </section>
+    </div>}
   </div>;
 }
 
@@ -2690,7 +4097,7 @@ function DatasetManagement() {
   </div>;
 }
 
-function ImageDataCenter({ page }: { page: number }) {
+function ImageDataCenter({ page, active }: { page: number; active: boolean }) {
   const visitedPages = useRef(new Set<number>());
   visitedPages.current.add(page);
   const persistentPages = [
@@ -2704,9 +4111,9 @@ function ImageDataCenter({ page }: { page: number }) {
 
   return <div className="data-center-pages">
     {persistentPages.map((Page, index) => visitedPages.current.has(index) && (
-      <div className="data-center-tab-panel" hidden={page !== index} key={index}>
-        {index === 4 ? <ManualAnnotation active={page === 4} /> : <Page />}
-      </div>
+      <section className="center-page-content data-center-tab-panel" hidden={page !== index} key={index}>
+        {index === 4 ? <ManualAnnotation active={active && page === 4} /> : <Page />}
+      </section>
     ))}
   </div>;
 }
@@ -4140,34 +5547,28 @@ function ToolLibrary() {
 function FavoriteTools() {
   const [picker, setPicker] = useState(false);
   const [tools, setTools] = useState<StoredCapability[]>([]);
-  const [published, setPublished] = useState<StoredCapability[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [pickerIds, setPickerIds] = useState<string[]>([]);
   const [pickerType, setPickerType] = useState("");
   const [pickerSearch, setPickerSearch] = useState("");
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(true);
-  const available = published.filter((item) => !tools.some((tool) => tool.id === item.id));
-  const pickerTypes = [...new Set(available.map((item) => item.type))].sort();
-  const normalizedPickerSearch = pickerSearch.trim().toLowerCase();
-  const filteredAvailable = available.filter((item) =>
-    (!pickerType || item.type === pickerType)
-    && (!normalizedPickerSearch || `${item.name} ${item.id} ${item.type} ${item.summary || ""} ${(item.categories || []).join(" ")}`.toLowerCase().includes(normalizedPickerSearch)),
-  );
+  const [pickerPage, setPickerPage] = useState(0);
+  const search = useCapabilitySearch({ query: pickerSearch, kind: pickerType, page: pickerPage, enabled: picker, excludeToolSet: true });
+  const filteredAvailable = search.result?.items || [];
+  const pickerTypes = [...new Set([...Object.keys(search.result?.type_counts || {}), ...(pickerType ? [pickerType] : [])])].sort();
   const pickerGroups = (pickerType ? [pickerType] : pickerTypes).map((type) => ({ type, items: filteredAvailable.filter((item) => item.type === type) })).filter((group) => group.items.length);
   const iconFor = (type: string) => ({ 模型: WandSparkles, 算法: Boxes, 脚本: FileInput, 工具: Workflow, 服务: Server }[type] || Workflow);
   async function loadToolSet() {
     setLoading(true);
-    const [toolResponse, capabilityResponse] = await Promise.all([fetch("/api/tool-set"), fetch("/api/capabilities")]);
-    if (!toolResponse.ok || !capabilityResponse.ok) {
-      setMessage("工具集或能力中心读取失败");
+    const toolResponse = await fetch("/api/tool-set");
+    if (!toolResponse.ok) {
+      setMessage("工具集读取失败");
       setLoading(false);
       return;
     }
     const toolResult = await toolResponse.json() as { items: StoredCapability[] };
-    const capabilities = await capabilityResponse.json() as StoredCapability[];
     setTools(toolResult.items);
-    setPublished(capabilities.filter((item) => item.status === "published"));
     setSelectedIds((current) => current.filter((id) => toolResult.items.some((item) => item.id === id)));
     setLoading(false);
   }
@@ -4207,7 +5608,7 @@ function FavoriteTools() {
             工具由流程或 llm_agent 选择调用；此处仅管理引用，删除不会影响能力中心内容。
           </p>
         </div>
-        <button className="btn primary" onClick={() => { setPickerType(""); setPickerSearch(""); setPicker(true); }}><Plus size={14} />从能力中心添加</button>
+        <button className="btn primary" onClick={() => { setPickerType(""); setPickerSearch(""); setPickerPage(0); setPicker(true); search.refresh(); }}><Plus size={14} />从能力中心添加</button>
       </section>
       {message && <div className="source-message"><CircleCheck size={13} />{message}</div>}
       <section className="favorite-note">
@@ -4256,8 +5657,8 @@ function FavoriteTools() {
             <button onClick={() => setPicker(false)}><X size={16} /></button>
           </header>
           <div className="cap-picker-filters">
-            <label><span>分类</span><select value={pickerType} onChange={(event) => setPickerType(event.target.value)}><option value="">全部分类 ({available.length})</option>{pickerTypes.map((type) => <option value={type} key={type}>{type} ({available.filter((item) => item.type === type).length})</option>)}</select></label>
-            <label><span>检索</span><div><Search size={13} /><input value={pickerSearch} onChange={(event) => setPickerSearch(event.target.value)} placeholder="名称、ID、说明或标签" /></div></label>
+            <label><span>分类</span><select value={pickerType} onChange={(event) => { setPickerType(event.target.value); setPickerPage(0); }}><option value="">全部分类</option>{pickerTypes.map((type) => <option value={type} key={type}>{type} ({search.result?.type_counts[type] || 0})</option>)}</select></label>
+            <label><span>检索</span><div><Search size={13} /><input maxLength={300} value={pickerSearch} onChange={(event) => { setPickerSearch(event.target.value); setPickerPage(0); }} placeholder="名称、ID、用途或运行环境" /></div></label>
           </div>
           <section className="cap-picker-list">
             {pickerGroups.map((group) => { const ids = group.items.map((item) => item.id); const allSelected = ids.every((id) => pickerIds.includes(id)); return <section className="cap-picker-group" key={group.type}>
@@ -4267,9 +5668,11 @@ function FavoriteTools() {
                 <span><b>{name}</b><small>{id} · {type}{summary ? ` · ${summary}` : ""}</small></span><em>已发布</em>
               </article>)}
             </section>; })}
-            {!available.length && <div className="directory-empty">能力中心中的可用工具已全部加入</div>}
-            {!!available.length && !filteredAvailable.length && <div className="directory-empty">没有匹配的已发布能力</div>}
+            {search.loading && <div className="directory-empty">查询中…</div>}
+            {search.error && <div className="directory-empty" role="alert">{search.error}</div>}
+            {search.result && !filteredAvailable.length && <div className="directory-empty">没有匹配的可添加能力</div>}
           </section>
+          {search.result && <CapabilitySearchPaging page={pickerPage} total={search.result.total} pageSize={20} onChange={setPickerPage} />}
           <footer>
             <button className="btn" onClick={() => setPicker(false)}>取消</button>
             <button className="btn primary" disabled={!pickerIds.length} onClick={addPicked}>添加所选 ({pickerIds.length})</button>
@@ -4376,58 +5779,32 @@ function CapabilityCenter({ page }: { page: number }) {
   const [open, setOpen] = useState(false);
   const [source, setSource] = useState<CapabilitySource>("github");
   if (page === 0) return <CapabilityGallery />;
-  if (page === 1)
-    return (
-      <div className="stack">
-        <section className="capability-intro">
-          <div>
-            <small>统一接入</small>
-            <h2>能力接入与适配</h2>
-            <p>
-              从代码、目录或文档建立能力定义，并配置统一的输入、输出、参数和运行协议。
-            </p>
-          </div>
-          <button className="btn primary" onClick={() => setOpen(true)}>
-            <Plus size={14} />
-            接入能力
-          </button>
-        </section>
-        <section className="adapter-flow">
-          <article>
-            <i>1</i>
-            <h3>导入来源</h3>
-            <p>GitHub、本地目录或说明文档</p>
-          </article>
-          <ArrowRight />
-          <article>
-            <i>2</i>
-            <h3>识别能力</h3>
-            <p>模型、算法、脚本、工具或服务</p>
-          </article>
-          <ArrowRight />
-          <article>
-            <i>3</i>
-            <h3>配置适配</h3>
-            <p>输入输出、参数、环境与调用方式</p>
-          </article>
-          <ArrowRight />
-          <article>
-            <i>4</i>
-            <h3>验证发布</h3>
-            <p>测试后提供给业务页面调度</p>
-          </article>
-        </section>
-        <CapabilityDraftReview refresh={open} />
-        {open && (
-          <CapabilityImport
-            source={source}
-            setSource={setSource}
-            close={() => setOpen(false)}
-          />
-        )}
-      </div>
-    );
-  return <Reserved title="能力配置" />;
+  if (page === 2) return <MonitorCenter />;
+  const openSource = (value: CapabilitySource) => {
+    setSource(value);
+    setOpen(true);
+  };
+  return <div className="stack">
+    <section className="capability-intro">
+      <div><h2>能力接入</h2><p>选择来源，登记可用入口或验证实时接口。</p></div>
+    </section>
+    <div className="capability-groups">
+      <section><h3>静态资产</h3><p>项目、脚本、模型与算法</p>
+        <button className="btn" onClick={() => openSource("local")}>本地目录</button>
+        <button className="btn" onClick={() => openSource("github")}>GitHub 仓库</button>
+      </section>
+      <section><h3>工具与扩展</h3><p>登记工具配置，保留本地入口</p>
+        <button className="btn" onClick={() => openSource("mcp")}>本地 MCP</button>
+        <button className="btn" onClick={() => openSource("skill")}>Skill</button>
+      </section>
+      <section><h3>动态服务</h3><p>实时指标接口、客户端与 SDK</p>
+        <button className="btn primary" onClick={() => openSource("service")}>接入监控服务</button>
+        <button className="btn" onClick={() => openSource("client")}>客户端目录</button>
+      </section>
+    </div>
+    <CapabilityDraftReview refresh={open} />
+    {open && <CapabilityImport source={source} setSource={setSource} close={() => setOpen(false)} />}
+  </div>;
 }
 
 function CapabilityDraftReview({ refresh }: { refresh: boolean }) {
@@ -4438,7 +5815,14 @@ function CapabilityDraftReview({ refresh }: { refresh: boolean }) {
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
   const pageSize = 10;
-  const load = () => fetch("/api/capabilities").then((response) => response.json()).then((items: StoredCapability[]) => setRecords(items));
+  const search = useCapabilitySearch({ query, status: statusFilter, page, pageSize });
+  const load = () => {
+    search.refresh();
+    return fetch("/api/capabilities").then((response) => {
+      if (!response.ok) throw new Error();
+      return response.json();
+    }).then((items: StoredCapability[]) => setRecords(items)).catch(() => setRecords([]));
+  };
   useEffect(() => { load(); }, [refresh]);
   async function publishApproved() {
     setBusy(true);
@@ -4459,16 +5843,9 @@ function CapabilityDraftReview({ refresh }: { refresh: boolean }) {
   const statusMeta: Record<StoredCapability["status"], { label: string; empty: string }> = {
     draft: { label: "未审核", empty: "暂无未审核能力" }, published: { label: "已发布", empty: "暂无已发布能力" }, disabled: { label: "已停用", empty: "暂无已停用能力" }, deleted: { label: "已删除", empty: "暂无已删除能力" },
   };
-  const capabilityTypeOrder = ["模型", "算法", "脚本", "工具", "服务"];
-  const visible = records
-    .filter((item) => item.status === statusFilter && `${item.name} ${item.type} ${item.summary} ${(item.categories || []).join(" ")} ${item.source_location}`.toLowerCase().includes(query.toLowerCase()))
-    .sort((left, right) => {
-      const leftIndex = capabilityTypeOrder.indexOf(left.type);
-      const rightIndex = capabilityTypeOrder.indexOf(right.type);
-      return (leftIndex < 0 ? capabilityTypeOrder.length : leftIndex) - (rightIndex < 0 ? capabilityTypeOrder.length : rightIndex);
-    });
-  const pageCount = Math.max(1, Math.ceil(visible.length / pageSize));
-  const pageItems = visible.slice(page * pageSize, (page + 1) * pageSize);
+  const total = search.result?.total || 0;
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const pageItems = search.result?.items || [];
   const pageGroups = pageItems.reduce<Array<{ type: string; items: StoredCapability[] }>>((groups, item) => {
     const group = groups.find((entry) => entry.type === item.type);
     if (group) group.items.push(item);
@@ -4478,52 +5855,60 @@ function CapabilityDraftReview({ refresh }: { refresh: boolean }) {
   const pageIds = pageItems.map((item) => item.id);
   const selectedOnPage = pageIds.filter((id) => approved.includes(id)).length;
   const allPageApproved = pageIds.length > 0 && selectedOnPage === pageIds.length;
-  useEffect(() => { if (page >= pageCount) setPage(pageCount - 1); }, [page, pageCount]);
+  useEffect(() => { if (search.result && page >= pageCount) setPage(pageCount - 1); }, [page, pageCount, search.result]);
   function toggleAllOnPage() {
     setApproved((current) => allPageApproved ? current.filter((id) => !pageIds.includes(id)) : [...new Set([...current, ...pageIds])]);
   }
   return <section className="panel capability-review-panel">
     <header className="review-head"><span><small>人工审核与发布</small><h3>能力审核清单</h3><p>未审核能力不会被业务调用；删除只进入回收状态，可随时恢复。</p></span>{statusFilter === "draft" && <button className="btn primary" disabled={!approved.length || busy} onClick={publishApproved}>{busy ? "发布中..." : `发布所选 (${approved.length})`}</button>}</header>
-    <div className="review-controls"><div>{(Object.keys(statusMeta) as StoredCapability["status"][]).map((status) => <button className={statusFilter === status ? "active" : ""} onClick={() => { setStatusFilter(status); setApproved([]); setPage(0); }} key={status}>{statusMeta[status].label} {records.filter((item) => item.status === status).length}</button>)}</div><span className="review-visible-count">显示 {visible.length ? page * pageSize + 1 : 0}–{Math.min((page + 1) * pageSize, visible.length)} / {visible.length} 项</span><label><Search size={13} /><input value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} placeholder="检索名称、类型、标签、来源或摘要" /></label></div>
+    <div className="review-controls"><div>{(Object.keys(statusMeta) as StoredCapability["status"][]).map((status) => <button className={statusFilter === status ? "active" : ""} onClick={() => { setStatusFilter(status); setApproved([]); setPage(0); }} key={status}>{statusMeta[status].label} {records.filter((item) => item.status === status).length}</button>)}</div><span className="review-visible-count">{search.loading ? "查询中…" : `找到 ${total} 项`}</span><label><Search size={13} /><input aria-label="查询待审核能力" maxLength={300} value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} placeholder="检索名称、用途、运行环境或来源" /></label></div>
+    {search.error && <p role="alert">{search.error} <button type="button" className="btn" onClick={search.refresh}>重试</button></p>}
     <div className="cap-review-row head"><span>{statusFilter === "draft" ? <label className="review-select-all"><input type="checkbox" checked={allPageApproved} ref={(input) => { if (input) input.indeterminate = selectedOnPage > 0 && !allPageApproved; }} disabled={!pageItems.length} onChange={toggleAllOnPage} />全选本页</label> : "状态"}</span><span>能力</span><span>分类标签</span><span>来源</span><span>操作</span></div>
     {pageGroups.map((group) => <div className="cap-review-group" key={group.type}>
-      <div className={`cap-review-group-head type-${capabilityTypeClass[group.type] || "other"}`}><span>{group.type}</span><small>本页 {group.items.length} 项 · 共 {visible.filter((item) => item.type === group.type).length} 项</small></div>
+      <div className={`cap-review-group-head type-${capabilityTypeClass[group.type] || "other"}`}><span>{group.type}</span><small>本页 {group.items.length} 项 · 共 {search.result?.type_counts[group.type] || 0} 项</small></div>
       {group.items.map((item) => <div className="cap-review-row" key={item.id}><label>{statusFilter === "draft" ? <input type="checkbox" checked={approved.includes(item.id)} onChange={() => setApproved((current) => current.includes(item.id) ? current.filter((id) => id !== item.id) : [...current, item.id])} /> : <i className={`status-dot ${item.status}`} />}</label><span><b>{item.name}</b><small>{item.type} · {item.invocation || "待配置"}</small></span><div>{item.categories?.map((tag) => <em key={tag} style={categoryTagStyle(tag)}>{tag}</em>)}</div><span><b>{item.source_type}</b><small title={item.source_location}>{item.source_location}</small></span><div className="review-actions">{item.status === "published" && <><button title="撤回为未审核" onClick={() => changeStatus(item.id, "draft")}><Archive size={12} /></button><button title="停用能力" onClick={() => changeStatus(item.id, "disabled")}><XCircle size={12} /></button></>}{item.status === "disabled" && <button title="重新发布" onClick={() => changeStatus(item.id, "published")}><Play size={12} /></button>}{item.status === "deleted" ? <button title="恢复到未审核" onClick={() => changeStatus(item.id, "draft")}><RefreshCw size={12} /></button> : <button title="移入已删除" onClick={() => remove(item.id)}><X size={13} /></button>}</div></div>)}
     </div>)}
-    {!visible.length && <div className="capability-empty"><Workflow size={22} /><b>{statusMeta[statusFilter].empty}</b><span>{query ? "没有匹配当前检索条件的能力。" : statusFilter === "draft" ? "接入来源并完成 AI 分析后，先保存到这里等待审核。" : "该状态下还没有能力记录。"}</span></div>}
-    {!!visible.length && <div className="review-pagination"><span>第 {page + 1} / {pageCount} 页</span><div><button disabled={page === 0} onClick={() => setPage((value) => Math.max(0, value - 1))}><ChevronLeft size={13} /></button><button disabled={page + 1 >= pageCount} onClick={() => setPage((value) => Math.min(pageCount - 1, value + 1))}><ChevronRight size={13} /></button></div></div>}
+    {search.result && !total && <div className="capability-empty"><Workflow size={22} /><b>{query.trim() ? "暂无匹配能力" : statusMeta[statusFilter].empty}</b></div>}
+    {search.result && <CapabilitySearchPaging page={page} total={total} pageSize={pageSize} onChange={setPage} />}
   </section>;
 }
 function CapabilityGallery() {
+  const [group, setGroup] = useState("");
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<StoredCapability | null>(null);
   const [source, setSource] = useState<CapabilitySource>("github");
-  const [records, setRecords] = useState<StoredCapability[]>([]);
   const [filter, setFilter] = useState("全部");
   const [query, setQuery] = useState("");
-  const [expandedTypes, setExpandedTypes] = useState<string[]>([]);
-  const [previewCount, setPreviewCount] = useState(4);
-  const capabilityGroupsRef = useRef<HTMLDivElement>(null);
-  const load = () => fetch("/api/capabilities").then((response) => response.json()).then((items: StoredCapability[]) => setRecords(items.filter((item) => item.status === "published" || item.status === "disabled")));
-  useEffect(() => { load(); }, [open]);
-  useEffect(() => {
-    const container = capabilityGroupsRef.current;
-    if (!container) return;
-    const update = () => setPreviewCount(Math.max(1, Math.floor((container.clientWidth + 12) / 282)));
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(container);
-    return () => observer.disconnect();
-  }, [filter, records.length]);
-  const published = records.filter((item) => (filter === "全部" || item.type === filter) && `${item.name} ${item.summary} ${(item.categories || []).join(" ")}`.toLowerCase().includes(query.toLowerCase()));
+  const [purpose, setPurpose] = useState("");
+  const [status, setStatus] = useState("published");
+  const [page, setPage] = useState(0);
+  const [actionError, setActionError] = useState("");
+  const pageSize = 20;
+  const { result, loading, error, refresh } = useCapabilitySearch({ query, status: status || "published,disabled", kind: filter === "全部" ? "" : filter, purpose, group, page, pageSize });
+  const published = result?.items || [];
+  const total = result?.total || 0;
   const capabilityTypes = ["模型", "算法", "脚本", "工具", "服务"];
   const iconFor = (type: string) => ({ 模型: WandSparkles, 算法: Boxes, 脚本: FileInput, 工具: Settings, 服务: Server }[type] || Workflow);
-  async function remove(id: string) { if (!window.confirm("确定将这个能力移入已删除？之后可在审核清单中恢复。")) return; await fetch(`/api/capabilities/${id}`, { method: "DELETE" }); await load(); }
+  async function remove(id: string) {
+    if (!window.confirm("确定将这个能力移入已删除？之后可在审核清单中恢复。")) return;
+    try {
+      setActionError("");
+      const response = await fetch(`/api/capabilities/${id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error();
+      if (published.length === 1 && page > 0) setPage(page - 1);
+      refresh();
+    } catch { setActionError("移除能力失败，请重试。"); }
+  }
   const capabilityCard = (item: StoredCapability) => { const Icon = iconFor(item.type); const typeClass = capabilityTypeClass[item.type] || "other"; return (
     <article className={`capability-card type-${typeClass}`} key={item.id}>
       <header><i className={`cap-icon type-${typeClass}`}><Icon size={18} /></i><span className={`cap-type-badge type-${typeClass}`}>{item.type}</span><button title="删除能力" onClick={() => remove(item.id)}><X size={13} /></button></header>
       <h3>{item.name}</h3><code>{item.invocation || "待配置调用方式"}</code><p>{item.summary}</p>
+      {item.runtime && <small className="capability-runtime">{item.runtime}</small>}
+      {Boolean(item.matched_fields?.length) && <small className="capability-runtime">匹配 · {item.matched_fields?.join("、")}</small>}
       <div className="candidate-tags">{item.categories?.map((tag) => <em key={tag} style={categoryTagStyle(tag)}>{tag}</em>)}</div>
+      {Boolean(item.purposes?.length) && <div className="capability-purpose-tags">{item.purposes?.map((tag) =>
+        <button type="button" key={tag} onClick={() => { setPurpose(tag); setPage(0); }}>{tag}</button>
+      )}</div>}
       <footer><span>{item.status === "published" ? "已发布" : "已停用"}</span><button onClick={() => setEditing(item)}>编辑配置 <ChevronRight size={13} /></button></footer>
     </article>
   ); };
@@ -4544,32 +5929,55 @@ function CapabilityGallery() {
       </section>
       <section className="cap-gallery-toolbar">
         <div>
-          {["全部", "模型", "算法", "脚本", "工具", "服务"].map((type) => <button className={filter === type ? "active" : ""} onClick={() => setFilter(type)} key={type}>{type} {type === "全部" ? records.length : records.filter((item) => item.type === type).length}</button>)}
+          {["全部", ...capabilityTypes].map((type) => <button type="button" className={filter === type ? "active" : ""} aria-pressed={filter === type} onClick={() => { setFilter(type); setPage(0); }} key={type}>
+            {type} {result && (type === "全部" ? Object.values(result.type_counts).reduce((sum, count) => sum + count, 0) : result.type_counts[type] || 0)}
+          </button>)}
         </div>
         <label>
           <Search size={14} />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索能力名称、用途或标签" />
+          <input aria-label="搜索能力" maxLength={300} value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} placeholder="例如 Python XML、批量改名" />
         </label>
       </section>
-      {filter === "全部" && published.length > 0 ? <div className="capability-groups" ref={capabilityGroupsRef}>
-        {capabilityTypes.map((type) => { const items = published.filter((item) => item.type === type); if (!items.length) return null; const expanded = expandedTypes.includes(type); const visibleItems = expanded ? items : items.slice(0, previewCount); const typeClass = capabilityTypeClass[type] || "other"; return <section className={`capability-group type-${typeClass}`} key={type}>
-          <header><span><i className={`cap-icon type-${typeClass}`}>{(() => { const Icon = iconFor(type); return <Icon size={17} />; })()}</i><span><small>能力分类</small><h2>{type}</h2></span><em>{items.length} 项</em></span>{items.length > previewCount && <button className="btn" onClick={() => setExpandedTypes((current) => expanded ? current.filter((item) => item !== type) : [...current, type])}>{expanded ? "收起" : `展开其余 ${items.length - previewCount} 项`}<ChevronRight className={expanded ? "expanded" : ""} size={14} /></button>}</header>
-          <div className="capability-grid">{visibleItems.map(capabilityCard)}</div>
-        </section>; })}
-      </div> : <div className="capability-grid">{published.map(capabilityCard)}{!published.length && <div className="capability-empty"><Boxes size={22} /><b>暂无匹配能力</b><span>可以接入现有来源，或让 Agent 将验证有效的脚本和工具保存到“接入与生成”。</span></div>}</div>}
+      <section className="capability-search-filters" aria-label="按用途和状态筛选">
+        <label>接入类别<select value={group} onChange={(event) => { setGroup(event.target.value); setFilter("全部"); setPage(0); }}>
+          <option value="">全部类别</option><option value="static">静态资产</option>
+          <option value="tools">工具与扩展</option><option value="dynamic">动态服务</option>
+        </select></label>
+        <label>解决什么问题<select value={purpose} onChange={(event) => { setPurpose(event.target.value); setPage(0); }}>
+          <option value="">全部用途</option>
+          {(result?.purposes || []).map((item) => <option key={item.label} value={item.label}>{item.label} · {item.count}</option>)}
+          {!result && purpose && <option value={purpose}>{purpose}</option>}
+        </select></label>
+        <label>发布状态<select value={status} onChange={(event) => { setStatus(event.target.value); setPage(0); }}>
+          <option value="published">已发布</option><option value="disabled">已停用</option><option value="">已发布与已停用</option>
+        </select></label>
+        <span role="status">{loading ? "查询中…" : result ? `找到 ${total} 项` : ""}</span>
+      </section>
+      {purpose && result && <p className="capability-purpose-description">{result.purposes.find((item) => item.label === purpose)?.summary}</p>}
+      {(error || actionError) && <p role="alert">{error || actionError} {error && <button type="button" className="btn" onClick={refresh}>重试</button>}</p>}
+      <div className="capability-grid">
+        {published.map(capabilityCard)}
+        {result && !published.length && <div className="capability-empty"><Boxes size={22} /><b>暂无匹配能力</b><span>可以更换关键词或清除筛选。</span></div>}
+      </div>
+      {result && <CapabilitySearchPaging page={page} pageSize={pageSize} total={total} onChange={setPage} />}
       {open && (
         <CapabilityImport
           source={source}
           setSource={setSource}
-          close={() => setOpen(false)}
+          close={() => { setOpen(false); refresh(); }}
         />
       )}
-      {editing && <CapabilityEditor item={editing} close={() => setEditing(null)} saved={async () => { setEditing(null); await load(); }} />}
+      {editing?.monitor && <MonitorEditor item={{ ...editing.monitor, id: editing.id, name: editing.name, url: editing.source_location, status: editing.status === "published" ? "published" : "disabled" }}
+        close={() => { setEditing(null); refresh(); }} />}
+      {editing && !editing.monitor && <CapabilityEditor item={editing} purposeOptions={result?.purposes.filter((item) => item.label !== "未归类") || []}
+        close={() => setEditing(null)} saved={async () => { setEditing(null); refresh(); }} />}
     </div>
   );
 }
 
-function CapabilityEditor({ item, close, saved }: { item: StoredCapability; close: () => void; saved: () => Promise<void> }) {
+function CapabilityEditor({ item, purposeOptions, close, saved }: {
+  item: StoredCapability; purposeOptions: { label: string; summary: string }[]; close: () => void; saved: () => Promise<void>;
+}) {
   const [form, setForm] = useState({
     name: item.name,
     type: item.type,
@@ -4582,11 +5990,41 @@ function CapabilityEditor({ item, close, saved }: { item: StoredCapability; clos
     outputs: (item.outputs || []).join("\n"),
     parameters: (item.parameters || []).join("\n"),
     dependencies: (item.dependencies || []).join("\n"),
+    cli: {
+      workdir: item.source_type === "local" || item.source_type === "client" ? item.source_location : "",
+      command: "", effects: "", success: "", notes: "", evidence: "", ...item.cli,
+    },
   });
   const [busy, setBusy] = useState(false);
+  const [purposes, setPurposes] = useState(item.purpose_tags || []);
   const [error, setError] = useState("");
   const list = (value: string) => value.split(/[，,\n]/).map((part) => part.trim()).filter(Boolean);
   const change = (field: keyof typeof form, value: string) => setForm((current) => ({ ...current, [field]: value }));
+  const showCli = form.type === "脚本" || form.invocation === "CLI";
+  const changeCli = (field: keyof typeof form.cli, value: string) =>
+    setForm((current) => ({ ...current, cli: { ...current.cli, [field]: value } }));
+  async function suggestCli() {
+    const entries = list(form.entrypoints);
+    if (entries.length !== 1) { setError("请在入口文件中填写一个 Python 脚本路径"); return; }
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch("/api/capabilities/cli/suggest", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workdir: form.cli.workdir, entry: entries[0] }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "入口解析失败");
+      setForm((current) => ({
+        ...current, cli: { ...current.cli, workdir: result.cli.workdir, command: result.cli.command, evidence: result.cli.evidence },
+        parameters: result.parameters.length ? result.parameters.join("\n") : current.parameters,
+        runtime: current.runtime && current.runtime !== "待识别" ? current.runtime : "Python",
+        invocation: current.invocation && current.invocation !== "待适配" ? current.invocation : "CLI",
+      }));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "入口解析失败");
+    } finally { setBusy(false); }
+  }
   async function save() {
     if (!form.name.trim()) { setError("能力名称不能为空"); return; }
     setBusy(true); setError("");
@@ -4595,7 +6033,8 @@ function CapabilityEditor({ item, close, saved }: { item: StoredCapability; clos
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         name: form.name.trim(), type: form.type, summary: form.summary.trim(), invocation: form.invocation.trim(), runtime: form.runtime.trim(),
-        categories: list(form.categories), entrypoints: list(form.entrypoints), inputs: list(form.inputs), outputs: list(form.outputs), parameters: list(form.parameters), dependencies: list(form.dependencies),
+        cli: showCli ? form.cli : undefined,
+        categories: list(form.categories), purpose_tags: purposes, entrypoints: list(form.entrypoints), inputs: list(form.inputs), outputs: list(form.outputs), parameters: list(form.parameters), dependencies: list(form.dependencies),
       }),
     });
     if (!response.ok) { const body = await response.json().catch(() => ({})); setError(body.detail || "保存失败"); setBusy(false); return; }
@@ -4612,9 +6051,29 @@ function CapabilityEditor({ item, close, saved }: { item: StoredCapability; clos
           <label><span>运行环境</span><input value={form.runtime} onChange={(event) => change("runtime", event.target.value)} placeholder="Python 3.12、Node.js..." /></label>
         </div>
         <label><span>能力说明</span><textarea value={form.summary} onChange={(event) => change("summary", event.target.value)} rows={3} /></label>
+        {showCli && <fieldset className="cli-guide" disabled={busy}>
+          <legend>CLI 调用说明</legend>
+          <label><span>本地工作目录</span><input value={form.cli.workdir} onChange={(event) => changeCli("workdir", event.target.value)}
+            placeholder="填写脚本所在仓库的本地目录" /></label>
+          <label><span>入口文件（相对工作目录）</span><textarea value={form.entrypoints} onChange={(event) => change("entrypoints", event.target.value)} rows={1} /></label>
+          <button className="btn" disabled={!form.cli.workdir.trim()} onClick={suggestCli}>从入口补全</button>
+          <small>静态解析 Python 入口，更新命令和可识别的参数。保存前请核对占位符、解释器和参数。{form.cli.evidence && ` 来源 ${form.cli.evidence}`}</small>
+          <label><span>调用命令模板</span><textarea rows={2} value={form.cli.command} onChange={(event) => changeCli("command", event.target.value)}
+            placeholder='python "scripts/example.py" --input <输入目录>' /></label>
+          <div className="capability-editor-grid">
+            <label><span>执行影响</span><textarea rows={2} value={form.cli.effects} onChange={(event) => changeCli("effects", event.target.value)} placeholder="写入位置、覆盖规则、外部请求" /></label>
+            <label><span>验收条件</span><textarea rows={2} value={form.cli.success} onChange={(event) => changeCli("success", event.target.value)} placeholder="退出码、预期产物及检查方法" /></label>
+          </div>
+          <label><span>业务备注</span><textarea rows={2} value={form.cli.notes} onChange={(event) => changeCli("notes", event.target.value)} placeholder="适用场景和限制，凭据只填写配置方式" /></label>
+        </fieldset>}
         <label><span>分类标签</span><input value={form.categories} onChange={(event) => change("categories", event.target.value)} placeholder="使用逗号分隔，例如：图像处理，数据清洗" /></label>
+        {purposeOptions.length > 0 && <fieldset className="capability-purpose-editor">
+          <legend>用途分类</legend><small>可选多项。留空时，根据能力名称和分类标签识别。</small>
+          {purposeOptions.map((option) => <label key={option.label} title={option.summary}><input type="checkbox" checked={purposes.includes(option.label)}
+            onChange={(event) => setPurposes((current) => event.target.checked ? [...current, option.label] : current.filter((item) => item !== option.label))} />{option.label}</label>)}
+        </fieldset>}
         <div className="capability-editor-grid detail-fields">
-          <label><span>入口文件</span><textarea value={form.entrypoints} onChange={(event) => change("entrypoints", event.target.value)} rows={3} placeholder="每行一项" /></label>
+          {!showCli && <label><span>入口文件</span><textarea value={form.entrypoints} onChange={(event) => change("entrypoints", event.target.value)} rows={3} placeholder="每行一项" /></label>}
           <label><span>依赖</span><textarea value={form.dependencies} onChange={(event) => change("dependencies", event.target.value)} rows={3} placeholder="每行一项" /></label>
           <label><span>输入</span><textarea value={form.inputs} onChange={(event) => change("inputs", event.target.value)} rows={3} placeholder="每行一项" /></label>
           <label><span>输出</span><textarea value={form.outputs} onChange={(event) => change("outputs", event.target.value)} rows={3} placeholder="每行一项" /></label>
@@ -4628,7 +6087,7 @@ function CapabilityEditor({ item, close, saved }: { item: StoredCapability; clos
   </div>;
 }
 
-type CapabilitySource = "github" | "local" | "docs" | "service";
+type CapabilitySource = "github" | "local" | "mcp" | "skill" | "client" | "service";
 const capabilityTypeClass: Record<string, string> = { 模型: "model", 算法: "algorithm", 脚本: "script", 工具: "tool", 服务: "service" };
 const categoryPalette = [
   { background: "#e8f2eb", color: "#286b47", borderColor: "#cfe1d5" },
@@ -4644,6 +6103,7 @@ function categoryTagStyle(label: string): React.CSSProperties {
   return categoryPalette[Math.abs(hash) % categoryPalette.length];
 }
 type CapabilityCandidate = {
+  cli?: { workdir: string; command: string; effects: string; success: string; notes: string; evidence: string };
   name: string;
   type: string;
   summary: string;
@@ -4659,12 +6119,66 @@ type CapabilityCandidate = {
   evidence?: string[];
 };
 type StoredCapability = CapabilityCandidate & {
+  monitor?: Pick<Monitor, "field" | "token_env" | "version" | "kind" | "has_key" | "notes">;
   id: string;
   status: "draft" | "published" | "disabled" | "deleted";
   source_type: CapabilitySource;
   source_location: string;
   project_summary?: string;
+  purpose_tags?: string[];
+  purposes?: string[];
+  matched_fields?: string[];
 };
+
+interface CapabilitySearchResult {
+  items: StoredCapability[];
+  total: number;
+  type_counts: Record<string, number>;
+  purposes: { label: string; summary: string; count: number }[];
+}
+
+function useCapabilitySearch({ query = "", status = "published", kind = "", purpose = "", group = "", page = 0, pageSize = 20, enabled = true, excludeToolSet = false }: {
+  query?: string; status?: string; kind?: string; purpose?: string; group?: string; page?: number; pageSize?: number; enabled?: boolean; excludeToolSet?: boolean;
+} = {}) {
+  const [revision, setRevision] = useState(0);
+  const [state, setState] = useState<{ result?: CapabilitySearchResult; error?: string; requestKey: string }>();
+  const params = new URLSearchParams({ q: query.trim(), kind, purpose, group, offset: String(page * pageSize), limit: String(pageSize) });
+  status.split(",").forEach((value) => params.append("status", value));
+  if (excludeToolSet) params.set("exclude_tool_set", "true");
+  const url = `/api/capabilities/search?${params}`;
+  const requestKey = `${url}#${revision}`;
+  useEffect(() => {
+    if (!enabled) return;
+    const request = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch(url, { signal: request.signal });
+        if (!response.ok) throw new Error("能力查询失败");
+        const result = await response.json() as CapabilitySearchResult;
+        if (!request.signal.aborted) setState({ result, requestKey });
+      } catch {
+        if (!request.signal.aborted) setState({ error: "能力查询失败，请重试。", requestKey });
+      }
+    }, query.trim() ? 180 : 0);
+    return () => { window.clearTimeout(timer); request.abort(); };
+  }, [enabled, query, requestKey, url]);
+  const current = enabled && state?.requestKey === requestKey ? state : undefined;
+  return { ...current, loading: enabled && !current, refresh: () => setRevision((value) => value + 1) };
+}
+
+function CapabilitySearchPaging({ page, total, pageSize, onChange }: {
+  page: number; total: number; pageSize: number; onChange: (value: number) => void;
+}) {
+  const pages = Math.ceil(total / pageSize);
+  if (pages <= 1 && page === 0) return null;
+  return <div className="review-pagination capability-search-pagination">
+    <span>第 {page + 1} / {Math.max(pages, 1)} 页</span>
+    <div>
+      <button type="button" aria-label="上一页" disabled={!page} onClick={() => onChange(page - 1)}><ChevronLeft size={14} /></button>
+      <button type="button" aria-label="下一页" disabled={page + 1 >= pages} onClick={() => onChange(page + 1)}><ChevronRight size={14} /></button>
+    </div>
+  </div>;
+}
 
 function CapabilityImport({
   source,
@@ -4701,7 +6215,7 @@ function CapabilityImport({
     setResult(null);
     setImported(false);
     try {
-      const response = await fetch("/api/capabilities/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_type: source, location: location.trim(), preferred_type: preferredType, group: splitMode }) });
+      const response = await fetch("/api/capabilities/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_type: source, location: location.trim(), preferred_type: preferredType, group: source === "client" ? "client" : splitMode }) });
       const body = await response.json();
       if (!response.ok) throw new Error(body.detail || "来源分析失败");
       setResult(body);
@@ -4740,9 +6254,13 @@ function CapabilityImport({
   const sourceMeta: Record<CapabilitySource, { title: string; hint: string; placeholder: string; icon: typeof GitBranch }> = {
     github: { title: "GitHub 仓库", hint: "识别单一项目或脚本集合", placeholder: "https://github.com/owner/repository", icon: GitBranch },
     local: { title: "本地目录", hint: "扫描已有程序、模型和配置", placeholder: "D:\\capabilities\\image-tool", icon: Folder },
-    docs: { title: "说明文档", hint: "从文档提取服务或工具协议", placeholder: "Markdown、PDF 或文档 URL", icon: FileInput },
-    service: { title: "服务地址", hint: "分析 API、MCP 或常驻服务", placeholder: "https://service.example.com/openapi.json", icon: Server },
+    mcp: { title: "本地 MCP", hint: "读取服务配置清单", placeholder: "本地 MCP JSON 配置文件路径", icon: Settings },
+    skill: { title: "Skill", hint: "读取本地技能说明", placeholder: "SKILL.md 或所在目录", icon: FileInput },
+    client: { title: "客户端目录", hint: "识别客户端或 SDK 入口", placeholder: "本地客户端项目目录", icon: Terminal },
+    service: { title: "监控服务", hint: "读取实时数值", placeholder: "", icon: Server },
   };
+  if (source === "service") return <MonitorEditor close={close} />;
+  const manifest = source === "mcp" || source === "skill";
   return (
     <div className="import-backdrop" onMouseDown={close}>
       <section className="tool-import capability-import" onMouseDown={(e) => e.stopPropagation()}>
@@ -4750,7 +6268,7 @@ function CapabilityImport({
           <span>
             <small>能力中心</small>
             <h2>接入新能力</h2>
-            <p>AI 分析来源内容，拆分真实能力；确认后再进入统一协议适配。</p>
+            <p>{manifest ? "读取本地配置并登记入口，保存到预备清单。" : "识别项目入口，确认后保存到预备清单。"}</p>
           </span>
           <button onClick={close}>
             <X size={16} />
@@ -4758,17 +6276,17 @@ function CapabilityImport({
         </header>
         <div className="capability-import-status"><span><i className={aiSettings.configured ? "ready" : ""} />{aiSettings.provider === "deepseek" ? "DeepSeek" : "OpenRouter"} {aiSettings.configured ? "已配置" : "未配置"}<small>{aiSettings.model}</small></span><em>请在系统设置中维护 LLM 与 Key</em></div>
         <div className="import-types capability-source-types">
-          {(Object.keys(sourceMeta) as CapabilitySource[]).map((sourceId) => { const meta = sourceMeta[sourceId]; const Icon = meta.icon; return <button className={source === sourceId ? "active" : ""} onClick={() => { setSource(sourceId); setResult(null); setError(""); }} key={sourceId}><Icon size={18} /><span><b>{meta.title}</b><small>{meta.hint}</small></span></button>; })}
+          {(Object.keys(sourceMeta) as CapabilitySource[]).map((sourceId) => { const meta = sourceMeta[sourceId]; const Icon = meta.icon; return <button className={source === sourceId ? "active" : ""} onClick={() => { setSource(sourceId); setLocation(""); setResult(null); setError(""); }} key={sourceId}><Icon size={18} /><span><b>{meta.title}</b><small>{meta.hint}</small></span></button>; })}
         </div>
         <div className="import-form">
           <label>
             <span>{sourceMeta[source].title}</span>
             <div className="path-input">
-              <input value={location} onChange={(event) => setLocation(event.target.value)} placeholder={sourceMeta[source].placeholder} />
-              {source === "local" && <button className="btn" onClick={() => browseCapabilityDirectory(location || undefined)}><FolderTree size={13} />查看目录</button>}
+              <input value={location} onChange={(event) => setLocation(event.target.value)} placeholder={source === "local" ? "本地目录或单个 Python 文件路径" : sourceMeta[source].placeholder} />
+              {(source === "local" || source === "client") && <button className="btn" onClick={() => browseCapabilityDirectory(location || undefined)}><FolderTree size={13} />查看目录</button>}
             </div>
           </label>
-          <div className="form-row">
+          {!manifest && source !== "client" && <div className="form-row">
             <label>
               <span>能力类型</span>
               <select value={preferredType} onChange={(event) => setPreferredType(event.target.value)}>
@@ -4781,9 +6299,9 @@ function CapabilityImport({
                 <option value="auto">自动判断仓库形态</option><option value="collection">能力集合 · 逐项识别</option><option value="project">单一项目 · 主入口</option><option value="client">服务客户端 / SDK</option>
               </select>
             </label>
-          </div>
-          <div className="auto-category-note"><WandSparkles size={14} /><span><b>入口优先分析</b><small>启动文件、CLI 和公开服务入口优先；测试、示例与普通文档只作为证据</small></span></div>
-          {!result && <div className="parse-hint">
+          </div>}
+          {!manifest && <div className="auto-category-note"><WandSparkles size={14} /><span><b>入口优先分析</b><small>启动文件、CLI 和公开服务入口优先；测试、示例与普通文档只作为证据</small></span></div>}
+          {!manifest && !result && <div className="parse-hint">
             <Workflow size={15} />
             <span>
               <b>AI 将先判断项目边界，再拆分能力</b>
@@ -4792,13 +6310,18 @@ function CapabilityImport({
           </div>}
         </div>
         {error && <div className="capability-import-error"><CircleAlert size={14} />{error}</div>}
-        {result && <section className="capability-analysis-result"><header><span><small>{result.analysis.project_kind} · {result.analysis_mode}</small><h3>{result.analysis.project_name}</h3><p>{result.analysis.project_summary}</p></span><em>{result.inventory.file_count} 个文件</em></header><div>{result.analysis.capabilities.length ? result.analysis.capabilities.map((candidate) => <article key={candidate.name}><label><span><b>{candidate.name}</b><small>{candidate.type} · {candidate.invocation || "待适配"} · 置信度 {Math.round((candidate.confidence || 0) * 100)}%</small></span></label><div className="candidate-tags">{candidate.categories?.map((category) => <em key={category} style={categoryTagStyle(category)}>{category}</em>)}</div><p>{candidate.summary}</p><code>{candidate.entrypoints?.join(" · ") || "尚未识别入口"}</code></article>) : <div className="analysis-empty">当前来源适配器尚未抓取内容</div>}</div>{imported && <footer><CircleCheck size={14} />已保存 {result.analysis.capabilities.length} 项预备能力，请到“接入与适配”审核发布</footer>}</section>}
+        {result && <section className="capability-analysis-result"><header><span><small>{result.analysis.project_kind} · {result.analysis_mode}</small><h3>{result.analysis.project_name}</h3><p>{result.analysis.project_summary}</p></span><em>{result.inventory.file_count} 个文件</em></header><div>{result.analysis.capabilities.length ? result.analysis.capabilities.map((candidate) => <article key={candidate.name}><label><span><b>{candidate.name}</b><small>{candidate.type} · {candidate.invocation || "待适配"} · 置信度 {Math.round((candidate.confidence || 0) * 100)}%</small></span></label><div className="candidate-tags">{candidate.categories?.map((category) => <em key={category} style={categoryTagStyle(category)}>{category}</em>)}</div><p>{candidate.summary}</p><code>{candidate.entrypoints?.join(" · ") || "尚未识别入口"}</code>
+          {candidate.cli && <details className="cli-preview"><summary>{candidate.cli.command ? "查看命令模板" : candidate.cli.workdir ? "待补全命令" : "待绑定本地目录"}</summary>
+            <div>{candidate.cli.workdir}</div><div>{candidate.cli.command}</div>
+            {candidate.parameters?.map((param, index) => <div key={index}>{param}</div>)}
+          </details>}
+        </article>) : <div className="analysis-empty">当前来源适配器尚未抓取内容</div>}</div>{imported && <footer><CircleCheck size={14} />已保存 {result.analysis.capabilities.length} 项预备能力，请到“接入与适配”审核发布</footer>}</section>}
         {!result && Object.keys(taxonomy).length > 0 && <details className="capability-taxonomy"><summary>查看自动分类标签词表</summary><div>{Object.entries(taxonomy).map(([type, tags]) => <section key={type}><b>{type}</b><span>{tags.map((tag) => <em key={tag}>{tag}</em>)}</span></section>)}</div></details>}
         <footer>
           <button className="btn" onClick={close}>
             取消
           </button>
-          {!result ? <button className="btn primary" disabled={!location.trim() || busy} onClick={analyzeSource}>{busy ? "分析中..." : aiSettings.configured ? "AI 分析来源" : "扫描来源"}</button> : <button className="btn primary" disabled={!result.analysis.capabilities.length || busy || imported} onClick={confirmImport}>{busy ? "保存中..." : "保存到预备清单"}</button>}
+          {!result ? <button className="btn primary" disabled={!location.trim() || busy} onClick={analyzeSource}>{busy ? "分析中..." : !manifest && aiSettings.configured ? "AI 分析来源" : "扫描来源"}</button> : <button className="btn primary" disabled={!result.analysis.capabilities.length || busy || imported} onClick={confirmImport}>{busy ? "保存中..." : "保存到预备清单"}</button>}
         </footer>
         {directoryOpen && <div className="cap-directory-browser"><header><span><small>本地目录</small><b>{directoryPath || "此电脑"}</b></span><button onClick={() => setDirectoryOpen(false)}><X size={14} /></button></header><nav><button className="btn" disabled={!directoryParent} onClick={() => directoryParent && browseCapabilityDirectory(directoryParent)}><ChevronLeft size={13} />上一级</button><button className="btn" onClick={() => browseCapabilityDirectory()}><HardDrive size={13} />磁盘</button></nav><div>{!directoryPath ? directoryRoots.map((root) => <button onClick={() => browseCapabilityDirectory(root)} key={root}><HardDrive size={14} /><span>{root}</span><ChevronRight size={13} /></button>) : directoryEntries.length ? directoryEntries.map((entry) => <button onClick={() => browseCapabilityDirectory(entry.path)} key={entry.path}><Folder size={14} /><span>{entry.name}</span><ChevronRight size={13} /></button>) : <p>当前目录没有子目录</p>}</div><footer><code>{directoryPath || "请选择目录"}</code><button className="btn primary" disabled={!directoryPath} onClick={() => { setLocation(directoryPath); setDirectoryOpen(false); }}>选择此目录</button></footer></div>}
       </section>

@@ -1,7 +1,8 @@
 from app import execution_service
 
 
-def test_detect_executors_has_stable_cards(monkeypatch):
+def test_detect_executors_has_stable_cards(monkeypatch, tmp_path):
+    monkeypatch.setattr(execution_service, "DSH_RUNTIME", tmp_path)
     monkeypatch.setattr(execution_service.shutil, "which", lambda command: f"C:/tools/{command}.exe" if command == "codex" else None)
 
     result = execution_service.detect_executors()
@@ -11,6 +12,198 @@ def test_detect_executors_has_stable_cards(monkeypatch):
     assert result[0]["executable"] == "C:/tools/codex.exe"
     assert result[1]["available"] is False
     assert result[1]["executable"] is None
+
+
+def test_native_chat_only_attaches_solution_reference_on_first_turn(tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    project = store.create_project(str(tmp_path), "Project")
+    task = store.create("Check project", "codex", project_id=project["id"])
+    monkeypatch.setattr(execution_service.shutil, "which", lambda command: command)
+    prompts = []
+
+    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id):
+        prompts.append(prompt)
+        events = [
+            {"type": "thread.started", "thread_id": "test-session"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}},
+        ]
+        return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)), "")
+
+    monkeypatch.setattr(store, "_stream_cli_chat", stream)
+    for message, expected_resume in (("Inspect the project", False), ("Continue", True)):
+        result, resumed = store.converse(
+            "codex", project["id"], message, {}, task["id"], emit=lambda _: None, native=True,
+            initial_reference=lambda: "\n[solution reference]",
+        )
+        assert result == "OK"
+        assert resumed is expected_resume
+    assert prompts == ["Inspect the project\n[solution reference]", "Continue"]
+
+
+def test_edited_chat_starts_new_session_and_resumes_only_that_session(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+    from app import main
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    project = store.create_project(str(tmp_path), "Project")
+    task = store.create("Original request", "codex", project_id=project["id"])
+    monkeypatch.setattr(main, "execution_store", store)
+    monkeypatch.setattr(main, "storage_hierarchy", lambda: {"categories": []})
+    monkeypatch.setattr(main, "_published_capability_refs", lambda: [])
+    monkeypatch.setattr(execution_service.shutil, "which", lambda command: command)
+    requests = []
+
+    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id):
+        requests.append((command, prompt, session_file))
+        events = [
+            {"type": "thread.started", "thread_id": "replacement-thread" if len(requests) > 1 else "original-thread"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}},
+        ]
+        return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)), "")
+
+    monkeypatch.setattr(store, "_stream_cli_chat", stream)
+    client = TestClient(main.app)
+    base = {"project_id": project["id"], "execution_id": task["id"]}
+    branch = {"chat_branch_id": "a" * 32, "retained_history": "Kept user input and answer"}
+    for payload, resumed in (
+        ({**base, "message": "Obsolete message"}, False),
+        ({**base, **branch, "message": "Corrected message"}, False),
+        ({**base, **branch, "message": "Follow-up"}, True),
+    ):
+        response = client.post("/api/chat/codex", json=payload)
+        assert response.status_code == 200
+        assert json.loads(response.content)["payload"]["resumed"] is resumed
+
+    original, replacement, followup = requests
+    assert replacement[2] != original[2] and followup[2] == replacement[2]
+    assert "Kept user input and answer" in replacement[1]
+    assert "Obsolete message" not in replacement[1]
+    assert "resume" not in replacement[0]
+    assert "replacement-thread" in followup[0] and "original-thread" not in followup[0]
+    assert "Kept user input and answer" not in followup[1]
+
+
+def test_native_cli_switches_isolate_sessions_and_permissions(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+    from app import main
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    project = store.create_project(str(tmp_path))
+    task = store.create("Check project", "codex", project_id=project["id"])
+    monkeypatch.setattr(main, "execution_store", store)
+    monkeypatch.setattr(main, "storage_hierarchy", lambda: {"categories": []})
+    monkeypatch.setattr(main, "_published_capability_refs", lambda: [])
+    monkeypatch.setattr(execution_service.shutil, "which", lambda name: name)
+    calls = []
+
+    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id):
+        calls.append((command, prompt))
+        if executor_id == "claude":
+            event = {"type": "result", "session_id": "cc-session", "result": "CC response", "subtype": "success"}
+        else:
+            event = {"type": "final", "sessionId": "dsh-session", "text": "DSH response", "reason": {"kind": "completed"}}
+        return subprocess.CompletedProcess(command, 0, json.dumps(event), "")
+
+    monkeypatch.setattr(store, "_stream_cli_chat", stream)
+    client = TestClient(main.app)
+    request = {"project_id": project["id"], "execution_id": task["id"], "message": "Inspect", "retained_history": "Previous work"}
+    for cli, resumed in [("claude", False), ("dsh", False), ("claude", True), ("dsh", True)]:
+        options = {"model": "sonnet", "reasoning_effort": "high"} if cli == "claude" else {}
+        reply = client.post(f"/api/chat/{cli}", json={**request, **options, "permission_mode": "workspace_write" if resumed else "read_only"})
+        payload = json.loads(reply.content)["payload"]
+        assert payload["executor_id"] == cli and payload["resumed"] is resumed
+        assert ("Previous work" in calls[-1][1]) is not resumed
+    assert "plan" in calls[0][0] and "Read,Glob,Grep" in calls[0][0] and "sonnet" in calls[0][0] and "high" in calls[0][0]
+    assert "read-only" in calls[1][0] and "headless" in calls[1][0]
+    assert "acceptEdits" in calls[2][0] and "cc-session" in calls[2][0] and "--resume" in calls[2][0]
+    assert "workspace-write" in calls[3][0] and "dsh-session" in calls[3][0] and "--session-id" in calls[3][0]
+    assert all("Inspect" not in command for command, _ in calls)
+
+
+def test_cli_progress_and_failed_terminal_events(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import pytest
+
+    events = []
+    execution_service.ExecutionStore._chat_progress({"type": "stream_event", "event": {
+        "type": "content_block_delta", "delta": {"type": "text_delta", "text": "part"}}}, events.append)
+    execution_service.ExecutionStore._chat_progress({"type": "tool_result", "result": "tool data"}, events.append)
+    assert [event["kind"] for event in events] == ["delta", "tool"]
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    project = store.create_project(str(tmp_path))
+    task = store.create("Check", "codex", project_id=project["id"])
+    monkeypatch.setattr(execution_service.shutil, "which", lambda name: name)
+    for cli, event in [
+        ("claude", {"type": "result", "is_error": True, "result": "CLI error"}),
+        ("dsh", {"type": "final", "text": "Incomplete", "reason": {"kind": "aborted"}}),
+    ]:
+        monkeypatch.setattr(store, "_stream_cli_chat", lambda *args: subprocess.CompletedProcess([], 0, json.dumps(event), ""))
+        with pytest.raises(ValueError):
+            store.converse(cli, project["id"], "Check", {}, task["id"], emit=events.append, native=True)
+
+
+def test_solution_sources_accept_project_files_and_reject_stale_or_external_paths(tmp_path):
+    import pytest
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    project = store.create_project(str(tmp_path), "Project")
+    strategy = store.create_strategy(project["id"], "Vision", "Inspect input")
+    (tmp_path / "rules.md").write_text("Group by model", encoding="utf-8")
+    sources = {"grouping_key": "models", "grouping_rule": "Group by model entry", "source_files": ["rules.md"]}
+    updated = store.update_strategy_sources(strategy["id"], strategy["updated_at"], sources)
+    assert updated["context"]["business_sources"] == sources
+    with pytest.raises(ValueError):
+        store.update_strategy_sources(strategy["id"], updated["updated_at"], {**sources, "source_files": ["../rules.md"]})
+    with pytest.raises(ValueError):
+        store.update_strategy_sources(strategy["id"], strategy["updated_at"], sources)
+
+
+def test_new_solution_persists_sources_for_its_first_chat(tmp_path):
+    import pytest
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    project = store.create_project(str(tmp_path), "Project")
+    (tmp_path / "README.md").write_text("Project overview", encoding="utf-8")
+    context = {"business_sources": {"grouping_key": "module", "source_files": ["README.md"]}}
+    solution = store.create_strategy(project["id"], "Development checks", "Review source documents", context=context)
+    task = store.instantiate_strategy(solution["id"])
+
+    assert task["context"]["strategy"]["id"] == solution["id"]
+    assert task["context"]["business_sources"] == context["business_sources"]
+    with pytest.raises(ValueError, match="不存在"):
+        store.create_strategy(project["id"], "Invalid sources", "Review", context={
+            "business_sources": {"source_files": ["missing.md"]},
+        })
+
+
+def test_solution_run_history_is_scoped_to_project_and_strategy(tmp_path):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    project = store.create_project(str(tmp_path), "Project")
+    another_path = tmp_path / "other"
+    another_path.mkdir()
+    another_project = store.create_project(str(another_path), "Other project")
+    main = store.create_strategy(project["id"], "Images", "Inspect the project")
+    child = store.create_strategy(
+        project["id"], "Resize", "Run the resize checks", parent_strategy_id=main["id"], strategy_kind="child",
+    )
+    root_run = store.instantiate_strategy(main["id"])
+    child_run = store.instantiate_strategy(child["id"])
+    store.instantiate_strategy(child["id"])
+    foreign = store.create("Unrelated", "codex", project_id=another_project["id"], context=child_run["context"])
+    for run in (root_run, child_run, foreign):
+        store._finish(run["id"], "completed", 0, None)
+
+    assert [run["id"] for run in store.list_strategy_runs(main["id"], 10)] == [child_run["id"], root_run["id"]]
+    assert [run["id"] for run in store.list_strategy_runs(main["id"], 1, offset=1)] == [root_run["id"]]
+    assert [run["id"] for run in store.list_strategy_runs(child["id"], 10)] == [child_run["id"]]
 
 
 def test_execution_store_persists_drafts_and_events(tmp_path):
@@ -119,6 +312,33 @@ def test_projects_bind_and_filter_executions(tmp_path):
     store.delete_project(first["id"])
     assert [item["id"] for item in store.list_projects()] == [second["id"]]
     assert store.list(project_id=first["id"]) == []
+
+
+def test_project_catalog_stays_empty_after_explicit_removal(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
+    monkeypatch.setattr(main, "execution_store", store)
+    client = TestClient(main.app)
+    assert client.get("/api/projects").json() == {"items": []}
+
+    project = client.post("/api/projects", json={"path": str(root)}).json()
+    project_id = project["id"]
+    strategy = store.create_strategy(project_id, "Documentation", "Inspect the docs")
+    task = store.instantiate_strategy(strategy["id"])
+
+    assert client.delete(f"/api/strategies/{strategy['id']}").status_code == 204
+    assert client.get(f"/api/strategies?project_id={project_id}").json() == {"items": []}
+    assert client.get("/api/projects").json()["items"][0]["id"] == project_id
+    assert client.get(f"/api/executions?project_id={project_id}").json()["items"][0]["id"] == task["id"]
+
+    assert client.delete(f"/api/projects/{project_id}").status_code == 204
+    assert client.get("/api/projects").json() == {"items": []}
+    assert client.get("/api/projects").json() == {"items": []}
+    assert root.is_dir()
 
 
 def test_strategy_preserves_recipe_and_creates_repeatable_drafts(tmp_path):
@@ -251,6 +471,23 @@ def test_failed_execution_retries_as_editable_version(tmp_path):
         assert "只有失败" in str(error)
     else:
         raise AssertionError("draft execution should not be retried")
+
+
+def test_run_record_keeps_agent_conclusion_and_actual_metric(tmp_path):
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    task = store.create("完整执行契约", "codex", str(tmp_path), context={"optimization": {"request": "回归评测"}})
+    log_path = tmp_path / "runs" / task["id"] / "events.jsonl"
+    log_path.write_text(
+        '{"type":"item.completed","item":{"type":"agent_message","text":"样本不足"}}\n'
+        '{"type":"item.completed","item":{"type":"command_execution","exit_code":0}}\n'
+        'process closed\n',
+        encoding="utf-8",
+    )
+    store._finish(task["id"], "completed", 0, None, {"passed": False, "value": 0.8, "detail": "0.8 < 0.9"})
+    result = store.result(task["id"])
+    assert result["final_message"] == "样本不足"
+    assert result["decision_record"]["problem"] == "回归评测"
+    assert result["decision_record"]["validation"] == "指标验收未通过：0.8 < 0.9"
 
 
 def test_execution_result_extracts_final_agent_message(tmp_path):
@@ -493,3 +730,92 @@ def test_strategy_prompt_change_tracks_source_and_rejects_stale_version(tmp_path
     with pytest.raises(ValueError):
         store.apply_strategy_prompt(strategy["id"], task["id"], strategy["updated_at"], "Stale edit", "Test conflict")
     assert store.get_strategy(strategy["id"])["prompt"] == changed["prompt"]
+
+
+def test_chat_organizers_keep_distinct_artifacts_and_full_solution_baseline(tmp_path, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    from app import main
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    project = store.create_project(str(tmp_path))
+    original = "x" * 4200 + "必须保留的规则"
+    strategy = store.create_strategy(project["id"], "geometry", original)
+    task = store.instantiate_strategy(strategy["id"])
+    monkeypatch.setattr(main, "execution_store", store)
+    monkeypatch.setattr(main, "_workflow_cli_resources", lambda *_: ([], []))
+    mixed = {"analysis": "核对样本", "goal": "验证新样本", "steps": ["运行回归"], "acceptance": "通过测试",
+             "handoff": "缺失样本", "reusable_prompt": "复测模板", "missing": ["样本版本"],
+             "strategy_change": {"prompt": "新版", "reason": "补充检查"}}
+    monkeypatch.setattr(store, "converse", lambda *args, **kwargs: (json.dumps(mixed), False))
+    client = TestClient(main.app)
+    request = {"goal": "旧目标", "execution_id": task["id"], "project_id": project["id"], "executor_id": "codex"}
+    card = client.post("/api/workflow-drafts/analyze", json={**request, "intent": "task"}).json()
+    assert card["goal"] == "验证新样本" and card["missing"] == ["样本版本"]
+    assert "strategy_change" not in card
+    solution = client.post("/api/workflow-drafts/analyze", json={**request, "intent": "solution"}).json()
+    assert "steps" not in solution and solution["strategy_change"]["before"] == original
+    assert solution["strategy_change"]["version"] == strategy["updated_at"]
+    del mixed["goal"]
+    assert client.post("/api/workflow-drafts/analyze", json={**request, "intent": "task"}).status_code == 422
+
+
+def test_resumed_chat_refreshes_solution_once_and_preserves_execution_snapshot(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+    from app import main
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    project = store.create_project(str(tmp_path))
+    strategy = store.create_strategy(project["id"], "geometry", "旧版本")
+    task = store.instantiate_strategy(strategy["id"])
+    monkeypatch.setattr(main, "execution_store", store)
+    monkeypatch.setattr(main, "_strategy_business_context", lambda *_: {"files": []})
+    monkeypatch.setattr(execution_service.shutil, "which", lambda command: command)
+    prompts = []
+
+    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id):
+        prompts.append(prompt)
+        events = [{"type": "thread.started", "thread_id": "test-session"},
+                  {"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}}]
+        return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)), "")
+
+    monkeypatch.setattr(store, "_stream_cli_chat", stream)
+    client = TestClient(main.app)
+    request = {"execution_id": task["id"], "project_id": project["id"], "message": "继续"}
+    client.post("/api/chat/codex", json=request)
+    store.apply_strategy_prompt(strategy["id"], task["id"], strategy["updated_at"], "新版本", "增加检查")
+    for _ in range(2):
+        result = client.post("/api/chat/codex", json=request)
+        assert json.loads(result.content)["payload"]["resumed"]
+    assert "旧版本" in prompts[0] and "新版本" in prompts[1] and prompts[2] == "继续"
+    assert store.get(task["id"])["prompt"] == "旧版本"
+    reference = client.post(f"/api/strategies/{strategy['id']}/execution-reference", params={"project_id": project["id"]})
+    assert reference.json()["prompt"] == "新版本"
+
+
+def test_candidate_auto_publication_requires_matching_metric_and_authorization(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    project = store.create_project(str(tmp_path))
+    strategy = store.create_strategy(project["id"], "geometry", "原方案")
+    candidate = {"strategy_id": strategy["id"], "version": strategy["updated_at"], "prompt": "候选", "reason": "补充验证"}
+    for score, allowed, published in [(0.8, True, False), (0.95, False, False), (0.95, True, True)]:
+        task = store.create("候选", "codex", project_id=project["id"], permission_mode="workspace_write", context={
+            "strategy": store.strategy_reference({**strategy, "prompt": "候选"}, None),
+            "strategy_candidate": candidate,
+            "authorization": {"mode": "autonomous", "allow_strategy_updates": allowed},
+            "workflow": {"steps": ["评测"], "acceptance": "精度", "handoff": "失败",
+                         "metric": {"file": "metrics.json", "key": "score", "operator": ">=", "threshold": 0.9}},
+        })
+        store.enqueue(task["id"])
+        (tmp_path / "metrics.json").write_text(json.dumps({"execution_id": task["id"], "score": score}), encoding="utf-8")
+        store._collect(task["id"], SimpleNamespace(stdout=[], wait=lambda: 0), tmp_path / "events.jsonl")
+        result = store.get(task["id"])
+        assert result["status"] == "completed"
+        assert (store.get_strategy(strategy["id"])["prompt"] == "候选") is published
+        assert ("candidate_result" in result["context"]) is published
+    assert len(store.list_strategy_changes(strategy["id"])) == 1
