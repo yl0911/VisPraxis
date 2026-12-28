@@ -12,7 +12,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 PARTITION_INSTRUCTIONS = """
 Read the current project's own documentation, configuration and dispatch or registration code.
 Propose its business partition based on actual public entry points. Pick the discriminator used by
-this project (for example question, model, or handler registration); do not invent a universal key.
+this project (for example a model identifier, algorithm family, or registered input type); do not invent a universal key.
 Handlers split across files can be one group. Different dataset versions or execution attempts are
 not new business types. Do not use dataset names or old card names as proof of support.
 Only inspect files. Do not edit or run application code or call services.

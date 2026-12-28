@@ -1,36 +1,26 @@
 from __future__ import annotations
 
-import base64
 import ipaddress
 import json
 import math
 import os
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from typing import Literal
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from . import capability_service as catalog
+from . import local_credentials
+from . import toolkit
 
 
 ReportQuery = Literal["health", "tasks", "hourly_report", "night_report", "daily_report"]
-ENDPOINTS = {
-    "health": "health", "tasks": "tasks", "hourly_report": "reports/hourly_report",
-    "night_report": "reports/night_report", "daily_report": "reports/daily_report",
-}
-PURPOSES = {
-    "health": "检查服务是否正常",
-    "tasks": "查看任务列表、下次运行时间和上次是否出错",
-    "hourly_report": "查询小时调用量",
-    "night_report": "查询夜间调用量",
-    "daily_report": "查询每日调用量",
-}
-REPORT_TIME = "at 可选，格式 YYYY-MM-DD HH:mm，留空查最近一个时段"
-REPORT_TIMEOUT_SECONDS = 30
+
+
+def _admin_monitor():
+    return toolkit.load(toolkit.SERVICE_ENTRIES["admin_monitor"])
 
 
 class MonitorConfig(BaseModel):
@@ -79,37 +69,6 @@ class MonitorTrigger(BaseModel):
     interval_seconds: int = Field(ge=5, le=86400)
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _request_json(url: str, headers: dict, limit: int = 65536, *, timeout: int = 4) -> object:
-    request = urllib.request.Request(url, headers=headers, method="GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            raw = response.read(limit + 1)
-    except urllib.error.HTTPError as error:
-        if error.code in (401, 403):
-            raise ValueError(f"监控服务拒绝访问（HTTP {error.code}），请检查凭据和权限") from None
-        raise ValueError(f"监控服务返回 HTTP {error.code}") from None
-    except TimeoutError:
-        raise ValueError(f"监控服务响应超时（{timeout} 秒）") from None
-    except urllib.error.URLError as error:
-        if isinstance(error.reason, TimeoutError):
-            raise ValueError(f"监控服务连接超时（{timeout} 秒）") from None
-        raise ValueError("监控服务连接失败，请检查地址、证书和网络") from None
-    except (OSError, ValueError, UnicodeError):
-        raise ValueError("监控服务连接失败，请检查地址、证书和网络") from None
-    if len(raw) > limit:
-        raise ValueError(f"监控响应超过 {limit // 1024} KiB")
-    try:
-        return json.loads(raw)
-    except (ValueError, RecursionError):
-        raise ValueError("监控服务需要返回 JSON") from None
-
-
 def probe(config: MonitorConfig) -> dict:
     if config.kind != "metric":
         raise ValueError("请先保存服务，再选择接口试读")
@@ -119,7 +78,7 @@ def probe(config: MonitorConfig) -> dict:
         if not token:
             raise ValueError("服务端未配置指定的令牌环境变量")
         headers["Authorization"] = f"Bearer {token}"
-    value = _request_json(config.url, headers)
+    value = _admin_monitor().request_json(config.url, headers)
     for key in config.field.split("."):
         if not isinstance(value, dict) or key not in value:
             raise ValueError(f"响应中缺少指标字段 {config.field}")
@@ -134,9 +93,7 @@ def _protect_key(secret: SecretStr, url: str) -> str:
     if not key or not key.isascii() or not key.isprintable() or " " in key:
         raise ValueError("请填写有效的 API Key")
     try:
-        import win32crypt
-        encrypted = win32crypt.CryptProtectData(key.encode(), "VisPraxis", url.encode(), None, None, 1)
-        return base64.b64encode(encrypted).decode()
+        return local_credentials.protect(key, url)
     except Exception:
         raise ValueError("无法使用 Windows 用户凭据保护 API Key") from None
 
@@ -146,9 +103,7 @@ def _read_key(item: dict) -> str:
     if not encrypted:
         raise ValueError("请先在能力中心编辑监控服务并填写 API Key")
     try:
-        import win32crypt
-        _, key = win32crypt.CryptUnprotectData(base64.b64decode(encrypted), item["url"].encode(), None, None, 1)
-        return key.decode()
+        return local_credentials.unprotect(encrypted, item["url"])
     except Exception:
         raise ValueError("无法读取 API Key，请在当前 Windows 账户下重新填写") from None
 
@@ -158,13 +113,14 @@ def describe(record: dict) -> dict:
     url = record["source_location"]
     read_url = f"http://127.0.0.1:4101/api/monitors/{record['id']}/read"
     if config.get("kind") == "usage":
+        admin_monitor = _admin_monitor()
         routes = [
             {
-                "query": query, "path": f"/{path}", "purpose": PURPOSES[query],
+                "query": query, "path": f"/{path}", "purpose": admin_monitor.PURPOSES[query],
                 "auth": "无需凭据" if query == "health" else "X-API-Key",
-                "parameters": REPORT_TIME if query.endswith("_report") else "",
+                "parameters": admin_monitor.REPORT_TIME if query.endswith("_report") else "",
             }
-            for query, path in ENDPOINTS.items()
+            for query, path in admin_monitor.ENDPOINTS.items()
         ]
     else:
         routes = [{
@@ -185,7 +141,30 @@ def monitors() -> list[dict]:
     ]
 
 
-def save_monitor(config: MonitorConfig, monitor_id: str | None = None, version: str | None = None) -> dict:
+def ensure_admin_card() -> dict:
+    with catalog._lock:
+        data = catalog._read_store()
+        records = data.setdefault("capabilities", [])
+        for item in records:
+            if (item.get("monitor", {}).get("kind") == "usage" and not item.get("source_id")
+                    and item["status"] != "deleted"):
+                return item
+        item = {
+            "id": f"cap-{uuid4().hex[:12]}", "name": "admin 通过率监控服务", "type": "服务",
+            "source_type": "service", "source_location": "", "status": "published",
+            "summary": "查询服务健康、任务列表和小时、夜间、日报", "categories": ["监控服务"],
+            "purpose_tags": ["自动化与运维"], "runtime": "HTTP JSON", "invocation": "GET",
+            "outputs": list(_admin_monitor().ENDPOINTS),
+            "monitor": {"kind": "usage", "version": uuid4().hex, "field": "", "token_env": "",
+                        "has_key": False, "notes": ""},
+        }
+        records.insert(0, item)
+        catalog._write_store(data)
+        return item
+
+
+def save_monitor(config: MonitorConfig, monitor_id: str | None = None, version: str | None = None, *,
+                 as_new: bool = False, reuse_credentials: bool = False) -> dict:
     sample = probe(config) if config.kind == "metric" else {"name": config.name}
     with catalog._lock:
         data = catalog._read_store()
@@ -194,6 +173,8 @@ def save_monitor(config: MonitorConfig, monitor_id: str | None = None, version: 
         if monitor_id and (not existing or not existing.get("monitor") or existing["status"] == "deleted"
                            or existing["monitor"]["version"] != version):
             raise ValueError("监控配置已变化，请重新打开")
+        if as_new and not existing:
+            raise ValueError("请先选择原监控服务")
         if any(item is not existing and item.get("monitor") and item.get("status") != "deleted"
                and item["name"].casefold() == config.name.casefold() for item in records):
             raise ValueError("已有同名监控服务")
@@ -204,19 +185,28 @@ def save_monitor(config: MonitorConfig, monitor_id: str | None = None, version: 
             "runtime": "HTTP JSON", "invocation": "GET", "outputs": [config.field],
             "monitor": {"field": config.field, "token_env": config.token_env, "version": uuid4().hex, "notes": config.notes},
         }
+        if as_new:
+            target = catalog.new_configuration(records, existing, config.name)
+            record.update(id=target["id"], source_id=target["source_id"], status=target["status"])
+        else:
+            target = existing
         keys = data.setdefault("monitor_keys", {})
         if config.kind == "usage":
+            if as_new and reuse_credentials and not config.api_key:
+                if existing["source_location"] != config.url or monitor_id not in keys:
+                    raise ValueError("仅可在同一服务地址下沿用已保存的 API Key")
+                keys[record["id"]] = keys[monitor_id]
             if existing and existing["source_location"] != config.url:
                 keys.pop(record["id"], None)
             if config.api_key:
                 keys[record["id"]] = _protect_key(config.api_key, config.url)
             record["summary"] = "查询服务健康、任务列表和小时、夜间、日报"
-            record["outputs"] = list(ENDPOINTS)
+            record["outputs"] = list(_admin_monitor().ENDPOINTS)
             record["monitor"].update(kind="usage", has_key=record["id"] in keys)
         else:
             keys.pop(record["id"], None)
-        if existing:
-            existing.update(record)
+        if target:
+            target.update(record)
         else:
             records.append(record)
         catalog._write_store(data)
@@ -227,32 +217,19 @@ def get_monitor(monitor_id: str, version: str | None = None) -> dict:
     item = next((item for item in monitors() if item["id"] == monitor_id and item["status"] == "published"), None)
     if not item:
         raise ValueError("监控服务已停用或不存在")
+    if not item["url"]:
+        raise ValueError("请先配置监控服务地址")
     if version and item["version"] != version:
         raise ValueError("监控配置已变更，请重新选择触发条件")
     return item
 
 
 def _read_usage(item: dict, query: ReportQuery | None, at: str | None) -> dict:
-    if query not in ENDPOINTS:
+    admin_monitor = _admin_monitor()
+    if query not in admin_monitor.ENDPOINTS:
         raise ValueError("请选择要查询的监控接口")
-    url = item["url"].rstrip("/") + "/" + ENDPOINTS[query]
-    if at:
-        if not query.endswith("_report"):
-            raise ValueError("仅报表支持指定时间")
-        try:
-            at = datetime.strptime(at, "%Y-%m-%d %H:%M").strftime("%Y-%m-%d %H:%M")
-        except ValueError:
-            raise ValueError("时间格式应为 YYYY-MM-DD HH:mm") from None
-        url += "?" + urlencode({"at": at}, quote_via=quote)
-    headers = {"Accept": "application/json"}
-    if query != "health":
-        headers["X-API-Key"] = _read_key(item)
-    timeout = REPORT_TIMEOUT_SECONDS if query.endswith("_report") else 4
-    data = _request_json(url, headers, 262144, timeout=timeout)
-    if query != "health" and headers["X-API-Key"] in json.dumps(data, ensure_ascii=False):
-        raise ValueError("监控响应包含凭据，已阻止返回")
-    return {"name": item["name"], "field": query, "data": data, "at": at,
-            "observed_at": datetime.now(timezone.utc).isoformat()}
+    key = "" if query == "health" else _read_key(item)
+    return {"name": item["name"], **admin_monitor.run(item["url"], query, api_key=key, at=at)}
 
 
 def read_monitor(monitor_id: str, version: str | None = None, *, query: ReportQuery | None = None, at: str | None = None) -> dict:
@@ -268,5 +245,5 @@ def read_monitor(monitor_id: str, version: str | None = None, *, query: ReportQu
     if item["notes"]:
         sample["notes"] = item["notes"]
     if item.get("kind") == "usage":
-        sample["purpose"] = PURPOSES[query]
+        sample["purpose"] = _admin_monitor().PURPOSES[query]
     return {**sample, "id": monitor_id, "version": item["version"]}

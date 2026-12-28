@@ -24,7 +24,7 @@ def test_native_chat_only_attaches_solution_reference_on_first_turn(tmp_path, mo
     monkeypatch.setattr(execution_service.shutil, "which", lambda command: command)
     prompts = []
 
-    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id):
+    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id, codex_thread=None):
         prompts.append(prompt)
         events = [
             {"type": "thread.started", "thread_id": "test-session"},
@@ -58,8 +58,8 @@ def test_edited_chat_starts_new_session_and_resumes_only_that_session(tmp_path, 
     monkeypatch.setattr(execution_service.shutil, "which", lambda command: command)
     requests = []
 
-    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id):
-        requests.append((command, prompt, session_file))
+    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id, codex_thread=None):
+        requests.append((codex_thread, prompt, session_file))
         events = [
             {"type": "thread.started", "thread_id": "replacement-thread" if len(requests) > 1 else "original-thread"},
             {"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}},
@@ -73,7 +73,7 @@ def test_edited_chat_starts_new_session_and_resumes_only_that_session(tmp_path, 
     for payload, resumed in (
         ({**base, "message": "Obsolete message"}, False),
         ({**base, **branch, "message": "Corrected message"}, False),
-        ({**base, **branch, "message": "Follow-up"}, True),
+        ({**base, "message": "Follow-up"}, True),
     ):
         response = client.post("/api/chat/codex", json=payload)
         assert response.status_code == 200
@@ -83,9 +83,32 @@ def test_edited_chat_starts_new_session_and_resumes_only_that_session(tmp_path, 
     assert replacement[2] != original[2] and followup[2] == replacement[2]
     assert "Kept user input and answer" in replacement[1]
     assert "Obsolete message" not in replacement[1]
-    assert "resume" not in replacement[0]
-    assert "replacement-thread" in followup[0] and "original-thread" not in followup[0]
+    assert replacement[0]["thread_id"] is None
+    assert followup[0]["thread_id"] == "replacement-thread"
     assert "Kept user input and answer" not in followup[1]
+    restored = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    state = restored.chat_state(task["id"])
+    assert state["branchId"] == branch["chat_branch_id"]
+    assert [turn["input"] for turn in state["turns"]] == ["Corrected message", "Follow-up"]
+    assert {item["id"] for item in state["sessions"]} == {"replacement-thread", "original-thread"}
+
+
+def test_codex_app_server_persists_thread_before_first_reply(tmp_path, monkeypatch):
+    import json
+    import sys
+    import threading
+    import pytest
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    session = tmp_path / "chat-native-codex.json"
+    def interrupted(process, prompt, options):
+        yield {"type": "thread.started", "thread_id": "native-thread"}
+        raise ValueError("connection closed")
+    monkeypatch.setattr(execution_service.codex_chat, "events", interrupted)
+    with pytest.raises(ValueError, match="connection closed"):
+        store._stream_cli_chat([sys.executable, "-c", "import time; time.sleep(5)"], str(tmp_path),
+                               "Check", session, lambda _: None, threading.Event(), "codex", {"sandbox": "read-only"})
+    assert json.loads(session.read_text(encoding="utf8"))["session_id"] == "native-thread"
 
 
 def test_native_cli_switches_isolate_sessions_and_permissions(tmp_path, monkeypatch):
@@ -103,7 +126,7 @@ def test_native_cli_switches_isolate_sessions_and_permissions(tmp_path, monkeypa
     monkeypatch.setattr(execution_service.shutil, "which", lambda name: name)
     calls = []
 
-    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id):
+    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id, codex_thread=None):
         calls.append((command, prompt))
         if executor_id == "claude":
             event = {"type": "result", "session_id": "cc-session", "result": "CC response", "subtype": "success"}
@@ -119,12 +142,59 @@ def test_native_cli_switches_isolate_sessions_and_permissions(tmp_path, monkeypa
         reply = client.post(f"/api/chat/{cli}", json={**request, **options, "permission_mode": "workspace_write" if resumed else "read_only"})
         payload = json.loads(reply.content)["payload"]
         assert payload["executor_id"] == cli and payload["resumed"] is resumed
-        assert ("Previous work" in calls[-1][1]) is not resumed
+        assert ("Previous work" in calls[-1][1]) == (len(calls) == 1)
+        assert ("[VisPraxis 本地业务参考" in calls[-1][1]) is not resumed
+        assert payload["handoff_count"] == int(len(calls) > 1)
     assert "plan" in calls[0][0] and "Read,Glob,Grep" in calls[0][0] and "sonnet" in calls[0][0] and "high" in calls[0][0]
     assert "read-only" in calls[1][0] and "headless" in calls[1][0]
     assert "acceptEdits" in calls[2][0] and "cc-session" in calls[2][0] and "--resume" in calls[2][0]
     assert "workspace-write" in calls[3][0] and "dsh-session" in calls[3][0] and "--session-id" in calls[3][0]
     assert all("Inspect" not in command for command, _ in calls)
+
+
+def test_chat_handoff_after_switch_and_backend_restart(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+    from app import main
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    project = store.create_project(str(tmp_path))
+    task = store.create("Check project", "codex", project_id=project["id"])
+    monkeypatch.setattr(main, "_published_capability_refs", lambda: [])
+    monkeypatch.setattr(main, "storage_hierarchy", lambda: {"categories": []})
+    monkeypatch.setattr(execution_service.shutil, "which", lambda name: name)
+    prompts = []
+
+    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id, codex_thread=None):
+        prompts.append(prompt)
+        if executor_id == "codex":
+            events = [{"type": "thread.started", "thread_id": "codex-id"},
+                      {"type": "item.completed", "item": {"type": "agent_message", "text": "codex-answer"}}]
+        elif executor_id == "claude":
+            events = [{"type": "result", "session_id": "cc-id", "result": "cc-answer", "subtype": "success"}]
+        else:
+            events = [{"type": "final", "sessionId": "dsh-id", "text": "dsh-answer", "reason": {"kind": "completed"}}]
+        return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)), "")
+
+    client = TestClient(main.app)
+    for idx, cli in enumerate(["codex", "codex", "claude", "dsh", "codex", "codex", "claude", "dsh"]):
+        if idx == 4:
+            store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+        monkeypatch.setattr(main, "execution_store", store)
+        monkeypatch.setattr(store, "_stream_cli_chat", stream)
+        reply = client.post(f"/api/chat/{cli}", json={"project_id": project["id"], "execution_id": task["id"],
+                                                       "message": f"turn-{idx}", "retained_history": "stale history"})
+        payload = json.loads(reply.content)["payload"]
+        assert payload["handoff_count"] == [0, 0, 2, 3, 2, 0, 3, 3][idx]
+        assert ("[VisPraxis 本地业务参考" in prompts[idx]) == (idx in (0, 2, 3))
+        assert ("stale history" in prompts[idx]) == (idx == 0)
+    assert prompts[1] == "turn-1" and prompts[5] == "turn-5"
+    assert "cc-answer" in prompts[4] and "dsh-answer" in prompts[4] and "codex-answer" not in prompts[4]
+    assert "turn-2" not in prompts[6] and "turn-3" in prompts[6]
+    state = client.get(f"/api/executions/{task['id']}/chat").json()
+    assert {item["id"] for item in state["sessions"]} == {"codex-id", "cc-id", "dsh-id"}
+    assert state["turns"][-1]["handoff_count"] == 3
 
 
 def test_cli_progress_and_failed_terminal_events(tmp_path, monkeypatch):
@@ -148,6 +218,58 @@ def test_cli_progress_and_failed_terminal_events(tmp_path, monkeypatch):
         monkeypatch.setattr(store, "_stream_cli_chat", lambda *args: subprocess.CompletedProcess([], 0, json.dumps(event), ""))
         with pytest.raises(ValueError):
             store.converse(cli, project["id"], "Check", {}, task["id"], emit=events.append, native=True)
+
+
+def test_chat_deadlines_allow_late_tool_calls_and_keep_a_turn_limit():
+    deadlines = execution_service._ChatDeadlines(0)
+    deadlines.progress(89, {"type": "tool_call", "callId": "first", "input": {"timeoutMs": 300000}})
+    assert deadlines.remaining(300)[0] > 0
+    deadlines.progress(389, {"type": "tool_result", "callId": "first"})
+    assert deadlines.remaining(389) == (600, "idle_timeout")
+    deadlines.progress(410, {"type": "tool_call", "callId": "second", "input": {"timeoutMs": 600000}})
+    assert deadlines.remaining(1010) == (30, "idle_timeout")
+    deadlines.progress(1020, {"type": "tool_result", "callId": "second"})
+    deadlines.progress(1400, {"type": "status"})
+    assert deadlines.remaining(1800) == (0, "timeout")
+
+
+def test_chat_trace_records_process_termination(tmp_path, monkeypatch):
+    import json
+    import sys
+    import threading
+    import pytest
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    monkeypatch.setattr(execution_service, "CHAT_TIMEOUT_SECONDS", 1.5)
+    monkeypatch.setattr(execution_service, "CHAT_IDLE_SECONDS", 0.5)
+    for expected, program in [
+        ("exited", 'print(\'{"type":"final"}\')'),
+        ("missing_terminal_event", 'print(\'{"type":"tool_call"}\')'),
+        ("process_error", "raise SystemExit(7)"),
+        ("idle_timeout", "import time; time.sleep(5)"),
+        ("timeout", 'import time\nwhile True:\n print(\'{"type":"status"}\', flush=True)\n time.sleep(0.1)'),
+        ("exited_after_tool", 'import time\nprint(\'{"type":"tool_call","callId":"late","input":{"timeoutMs":1000}}\', flush=True)\ntime.sleep(0.65)\nprint(\'{"type":"final"}\')'),
+        ("cancelled", "import time; time.sleep(5)"),
+    ]:
+        cancelled = threading.Event()
+        folder = tmp_path / expected
+        folder.mkdir()
+        args = ([sys.executable, "-c", program], str(tmp_path), "private input", folder / "chat.json",
+                lambda event: cancelled.set() if expected == "cancelled" else None, cancelled, "dsh")
+        if expected in ("timeout", "idle_timeout", "cancelled"):
+            with pytest.raises(ValueError):
+                store._stream_cli_chat(*args)
+        else:
+            store._stream_cli_chat(*args)
+        log = next(folder.glob("dsh-turn-*.jsonl")).read_text(encoding="utf8")
+        records = [json.loads(line) for line in log.splitlines()]
+        assert records[0]["type"] == "vispraxis.process_started"
+        assert records[-1]["type"] == "vispraxis.process_exited"
+        assert records[-1]["reason"] == ("exited" if expected == "exited_after_tool" else expected)
+        assert records[-1]["exit_code"] is not None
+        assert "private input" not in log
+        if expected in ("timeout", "idle_timeout", "cancelled"):
+            assert records[-2]["type"] == "vispraxis.stop_requested"
 
 
 def test_solution_sources_accept_project_files_and_reject_stale_or_external_paths(tmp_path):
@@ -775,7 +897,7 @@ def test_resumed_chat_refreshes_solution_once_and_preserves_execution_snapshot(t
     monkeypatch.setattr(execution_service.shutil, "which", lambda command: command)
     prompts = []
 
-    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id):
+    def stream(command, workspace, prompt, session_file, emit, cancelled, executor_id, codex_thread=None):
         prompts.append(prompt)
         events = [{"type": "thread.started", "thread_id": "test-session"},
                   {"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}}]

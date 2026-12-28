@@ -1,7 +1,10 @@
+import { CapabilityCard, CapabilityDialog, CapabilityFields, capabilityTypeClass, categoryTagStyle, nameField, notesField } from "./CapabilityUI";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChatReply } from "./ChatReply";
+import { ChatActivity } from "./ChatActivity";
 import { RunLog, RunChanges, RunSnapshot } from "./RunRecord";
 import { MonitorCenter, MonitorEditor, MonitorCondition, MonitorStatus, ObservationText, ReportSelector, useMonitors, type Monitor, type Observation, type MonitorTrigger, type MonitorCheck, type TriggerForm } from "./Monitors";
+import { RedisImageEditor, type RedisImageConfig } from "./RedisImages";
 import {
   Activity,
   Archive,
@@ -69,7 +72,7 @@ interface Payload {
   sources: DataSource[];
   images: ImageRecord[];
 }
-interface ExecutorInfo {
+export interface ExecutorInfo {
   id: string;
   name: string;
   description: string;
@@ -79,6 +82,11 @@ interface ExecutorInfo {
 }
 interface CliChatEvent {
   kind: string;
+  at?: string;
+  executor?: string;
+  stage?: string;
+  pending?: boolean;
+  isolated?: boolean;
   text?: string;
   output?: string;
   exit_code?: number;
@@ -111,15 +119,39 @@ async function readChatResponse(response: Response, onEvent: (event: CliChatEven
   }
 }
 
-interface TaskAnalysisTurn {
+export interface TaskAnalysisTurn {
+  started_at?: string;
+  finished_at?: string;
+  member_settings?: Record<string, { model?: string; reasoning_effort?: string }>;
+  participants?: string[];
+  meeting?: CliChatEvent[];
   observation?: Observation;
   events?: CliChatEvent[];
   delivery?: "pending" | "failed";
   error?: string;
   executor?: string;
   resumed?: boolean;
+  handoff_count?: number;
   input: string;
   reply: string;
+}
+
+function MeetingHistory({ turn, executors }: { turn: TaskAnalysisTurn; executors: ExecutorInfo[] }) {
+  const entries = turn.meeting || [];
+  return <div className="meeting-history">
+    {entries.map((entry, index) => {
+      const name = executors.find((item) => item.id === entry.executor)?.name || entry.executor;
+      if (entry.pending && entries.slice(index + 1).some((next) => next.stage === entry.stage && next.executor === entry.executor)) return null;
+      if (entry.pending) return <small key={index}>{name} · {entry.stage} · {turn.delivery === "failed" ? "已中断" : "进行中"}</small>;
+      if (entry.stage === "复核" && entry.text === turn.reply) return null;
+      const failed = entry.text?.startsWith("未完成 · ");
+      const show = turn.delivery === "pending" || failed || ["决策", "合并", "待确认", "任务转交", "补位完成", "阶段统计"].includes(entry.stage || "");
+      return <details key={index} data-stage={entry.stage} open={show}>
+        <summary>{entry.stage}{name && ` · ${name}`}{failed && " · 未完成"}</summary>
+        <ChatReply text={entry.text || ""} />
+      </details>;
+    })}
+  </div>;
 }
 
 function ChatExecutionEvents({ turn }: { turn: TaskAnalysisTurn }) {
@@ -167,6 +199,12 @@ interface StoredTaskChat {
   proposal?: WorkflowProposal;
   strategyProposal?: StrategyPromptProposal;
   branchId?: string;
+}
+
+interface NativeSession {
+  id: string;
+  executor: string;
+  branchId?: string | null;
 }
 
 const cardFields = {
@@ -688,6 +726,9 @@ function LocalWorkspace({
   const activeProject = projects.find((item) => item.id === activeProjectId);
   const [executors, setExecutors] = useState<ExecutorInfo[]>([]);
   const [activeExecutor, setActiveExecutor] = useState("codex");
+  const [peers, setPeers] = useState<string[]>([]);
+  const participants = [activeExecutor, ...peers];
+  const meetingMode = peers.length > 0;
   const [prompt, setPrompt] = useState("");
   const [optimizationMode, setOptimizationMode] = useState<"diagnose" | "optimize" | "extend" | "validate">("optimize");
   const [permissionMode, setPermissionMode] = useState<"read_only" | "workspace_write">("read_only");
@@ -883,15 +924,16 @@ function LocalWorkspace({
   const [claudeEffort, setClaudeEffort] = useState("");
   const [codexModels, setCodexModels] = useState<{ id: string; label: string; default: boolean; efforts: string[]; default_effort?: string }[]>([]);
   const [codexCatalogFailed, setCodexCatalogFailed] = useState(false);
+  const needsCodexModels = participants.includes("codex");
   useEffect(() => {
-    if (activeExecutor !== "codex") return;
+    if (!needsCodexModels) return;
     const controller = new AbortController();
     fetch("/api/executors/codex/models", { signal: controller.signal })
       .then((response) => response.ok ? response.json() : Promise.reject())
       .then((payload) => { setCodexModels(payload.items); setCodexCatalogFailed(false); })
       .catch(() => { if (!controller.signal.aborted) setCodexCatalogFailed(true); });
     return () => controller.abort();
-  }, [activeExecutor]);
+  }, [needsCodexModels]);
   const defaultCodexModel = codexModels.find((item) => item.default);
   const selectedCodexModel = codexModels.find((item) => item.id === codexModel) ?? defaultCodexModel;
   const codexEfforts = selectedCodexModel?.efforts ?? [];
@@ -902,9 +944,14 @@ function LocalWorkspace({
   const [analysisMessage, setAnalysisMessage] = useState("");
   const [editingTurn, setEditingTurn] = useState<{ index: number; previousInput: string }>();
   const [chatBranchId, setChatBranchId] = useState<string>();
+  const [nativeSessions, setNativeSessions] = useState<NativeSession[]>([]);
+  const [restoringChat, setRestoringChat] = useState(false);
+  const branchSessions = nativeSessions.filter((session) => (session.branchId || undefined) === chatBranchId);
+  const nativeSession = branchSessions.find((session) => session.executor === activeExecutor);
   const [analysisError, setAnalysisError] = useState("");
   const newChatFailure = useRef<{ id: string; input: string; detail: string } | null>(null);
   const [taskPanel, setTaskPanel] = useState<"chat" | "card" | "run">("chat");
+  const [activityOpen, setActivityOpen] = useState(false);
   const chatHistoryRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
   const chatSolutionPreviewRef = useRef<HTMLDetailsElement>(null);
@@ -933,10 +980,11 @@ function LocalWorkspace({
   const [report, setReport] = useState({ query: "health", at: "" });
   const [monitorRule, setMonitorRule] = useState<TriggerForm>();
   const monitors = useMonitors();
-  const publishedMonitors = monitors.items.filter((item) => item.status === "published");
+  const publishedMonitors = monitors.items.filter((item) => item.status === "published" && item.url);
   const reportSelected = publishedMonitors.some((item) => item.id === monitorId && item.kind === "usage");
   const workflowExecutionId = currentExecution?.id;
   const taskChatKey = `vispraxis:task-chat:${activeProjectId || "workspace"}:${workflowExecutionId || "new"}`;
+  useEffect(() => setActivityOpen(false), [taskChatKey, taskPanel]);
   useEffect(() => {
     const draft = currentExecution?.status === "draft" ? currentExecution : undefined;
     if (draft) {
@@ -953,6 +1001,7 @@ function LocalWorkspace({
     const turns = storedChat?.turns ?? currentExecution?.context?.analysis_turns ?? [];
     const previousExecutor = turns.at(-1)?.executor || currentExecution?.executor_id;
     if (previousExecutor) setActiveExecutor(previousExecutor);
+    setPeers(turns.at(-1)?.participants?.filter((id) => id !== previousExecutor) || []);
     setEditingTurn(undefined);
     setChatBranchId(storedChat?.branchId);
     setTaskPanel(openCard ? "card" : focus?.executionId === currentExecution?.id && focus?.panel === "run" ? "run" : "chat");
@@ -984,6 +1033,48 @@ function LocalWorkspace({
   useEffect(() => () => {
     workflowAiRequest.current?.abort();
   }, [activeProjectId, workflowExecutionId, newChatRevision]);
+  useEffect(() => {
+    setNativeSessions([]);
+    if (!workflowExecutionId) {
+      setRestoringChat(false);
+      return;
+    }
+    const request = new AbortController();
+    setRestoringChat(true);
+    fetch(`/api/executions/${workflowExecutionId}/chat`, { signal: request.signal, cache: "no-store" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("无法读取任务会话");
+        const state = await response.json();
+        if (request.signal.aborted) return;
+        setNativeSessions(state.sessions);
+        const local = readTaskChat(taskChatKey);
+        const branch = state.branchId || undefined;
+        if (local && state.turns && local.branchId === branch) {
+          const restored = local.turns.map((turn) => {
+            const saved = state.turns.find((item: TaskAnalysisTurn) => item.input === turn.input && item.reply === turn.reply
+              && item.executor === turn.executor && item.started_at);
+            return saved ? { ...turn, started_at: saved.started_at, finished_at: saved.finished_at,
+              meeting: saved.meeting, member_settings: saved.member_settings } : turn;
+          });
+          setAnalysisTurns(restored);
+        } else if (!local || state.turns && local.branchId !== branch) {
+          setChatBranchId(branch);
+          const executor = state.turns?.at(-1)?.executor || state.sessions[0]?.executor;
+          if (executor) setActiveExecutor(executor);
+          setPeers(state.turns?.at(-1)?.participants?.filter((id: string) => id !== executor) || []);
+          if (state.turns) {
+            const turns = state.turns.map((turn: TaskAnalysisTurn) => turn.delivery === "pending" && !state.running
+              ? { ...turn, delivery: "failed", error: "上轮对话中断" } : turn);
+            setAnalysisTurns(turns);
+            storeTaskChat(taskChatKey, { turns, branchId: branch });
+          }
+        }
+        if (state.running) setTaskMessage("此任务已有一轮对话在执行");
+      })
+      .catch(() => { if (!request.signal.aborted) setAnalysisError("任务会话读取失败，请重新打开任务"); })
+      .finally(() => { if (!request.signal.aborted) setRestoringChat(false); });
+    return () => request.abort();
+  }, [taskChatKey, workflowExecutionId]);
   const beginNewChat = () => {
     workflowAiRequest.current?.abort();
     setSelectedExecution(undefined);
@@ -1004,7 +1095,7 @@ function LocalWorkspace({
     chatInputRef.current?.focus();
   };
   const analyzeWorkflow = async (organize?: "task" | "solution") => {
-    if (organize && editingTurn) return;
+    if (restoringChat || (organize && editingTurn)) return;
     const nativeChat = !organize;
     const model = activeExecutor === "claude" ? claudeModel : activeExecutor === "codex" ? codexModel.trim() : "";
     const effort = activeExecutor === "claude" ? claudeEffort : activeExecutor === "codex" && codexEfforts.includes(codexEffort) ? codexEffort : "";
@@ -1012,7 +1103,13 @@ function LocalWorkspace({
     const input = organize === "solution"
       ? `根据当前对话和已有证据，提出更新当前关联方案的建议。${requestHint ? `本轮补充要求：${requestHint}` : ""}`
       : organize === "task" ? `根据当前对话整理本轮任务卡。${requestHint ? `本轮补充要求：${requestHint}` : ""}` : requestHint;
-    if (!input || !executors.some((executor) => executor.id === activeExecutor && executor.available)) return;
+    const meeting = nativeChat && meetingMode;
+    const memberSettings = {
+      codex: { model: codexModel.trim() || undefined, reasoning_effort: codexEfforts.includes(codexEffort) ? codexEffort : undefined },
+      claude: { model: claudeModel || undefined, reasoning_effort: claudeEffort || undefined },
+    };
+    const selectedSettings = Object.fromEntries(Object.entries(memberSettings).filter(([id]) => participants.includes(id)));
+    if (!input || !(meeting ? participants : [activeExecutor]).every((id) => executors.some((executor) => executor.id === id && executor.available))) return;
     const retainedTurns = editingTurn ? analysisTurns.slice(0, editingTurn.index) : analysisTurns;
     const goal = editingTurn || chatBranchId
       ? retainedTurns[0]?.input || input || prompt.trim()
@@ -1029,8 +1126,12 @@ function LocalWorkspace({
       proposal: keep(workflowProposal?.turnIndex) ? workflowProposal : undefined,
       strategyProposal: keep(strategyPromptProposal?.turnIndex) ? strategyPromptProposal : undefined,
     };
-    const retainedHistory = retainedTurns.filter((turn) => !turn.delivery).slice(-4)
-      .map((turn) => `用户：${turn.input.slice(0, 1200)}\nAI：${turn.reply.slice(0, 1600)}`).join("\n\n");
+    const completedTurns = retainedTurns.filter((turn) => !turn.delivery);
+    const historyText = (turns: TaskAnalysisTurn[]) => turns.slice(-4)
+      .map((turn) => `用户：${turn.input.slice(0, 1200)}\n${turn.executor || "AI"}：${turn.reply.slice(0, 1600)}`).join("\n\n");
+    const retainedHistory = historyText(completedTurns);
+    const lastSeen = !editingTurn && nativeSession ? completedTurns.map((turn) => turn.executor).lastIndexOf(activeExecutor) : -1;
+    const legacyHistory = lastSeen < 0 ? retainedHistory : historyText(completedTurns.slice(lastSeen + 1));
     if (editingTurn) {
       setEditingTurn(undefined);
       setChatBranchId(branchId);
@@ -1060,7 +1161,9 @@ function LocalWorkspace({
     const request = new AbortController();
     workflowAiRequest.current = request;
     const sentInput = input || goal;
-    const pending: TaskAnalysisTurn = { input: sentInput, reply: "", delivery: "pending", executor: activeExecutor };
+    const pending: TaskAnalysisTurn = { input: sentInput, reply: "", delivery: "pending", executor: activeExecutor,
+      participants: meeting ? participants : undefined, meeting: meeting ? [] : undefined,
+      started_at: new Date().toISOString(), member_settings: meeting ? selectedSettings : undefined };
     const sentTurns = [...retainedTurns, pending];
     setAnalysisTurns(sentTurns);
     setAnalysisMessage("");
@@ -1073,7 +1176,7 @@ function LocalWorkspace({
     let newDraft: ExecutionInfo | undefined;
     let conversationKey = taskChatKey;
     const markFailed = (detail: string) => {
-      const turns = [...retainedTurns, { ...pending, delivery: "failed" as const, error: detail, events: [...events] }];
+      const turns = [...retainedTurns, { ...pending, delivery: "failed" as const, error: detail, events: [...events], finished_at: new Date().toISOString() }];
       storeTaskChat(conversationKey, { ...chat, turns });
       setAnalysisTurns(turns);
       if (newDraft) newChatFailure.current = { id: newDraft.id, input: sentInput, detail };
@@ -1102,13 +1205,16 @@ function LocalWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(nativeChat ? {
           message: input, execution_id: executionId, project_id: activeProjectId,
+          participants: meeting ? participants : undefined,
+          member_settings: meeting ? selectedSettings : undefined,
           capability_ids: resources.filter((item) => item.kind === "capability").slice(0, 30).map((item) => item.id),
           monitor_id: monitorId || undefined,
           monitor_query: reportSelected ? report.query : undefined,
           monitor_at: reportSelected ? report.at || undefined : undefined,
-          chat_branch_id: branchId, retained_history: retainedHistory || undefined,
+          chat_branch_id: branchId, retained_history: (meeting ? retainedHistory : legacyHistory) || undefined,
+          retain_turns: editingTurn ? retainedTurns.length : undefined,
           permission_mode: fullAuthorization ? "workspace_write" : permissionMode,
-          model: model || undefined, reasoning_effort: effort || undefined, attach_context: attachChatContext,
+          model: meeting ? undefined : model || undefined, reasoning_effort: meeting ? undefined : effort || undefined, attach_context: attachChatContext,
         } : {
           intent: organize, goal, message: input || goal, conversation, execution_id: executionId, project_id: activeProjectId,
           model: model || undefined, reasoning_effort: effort || undefined,
@@ -1122,6 +1228,19 @@ function LocalWorkspace({
       });
       const payload = await readChatResponse(response, (event) => {
         if (request.signal.aborted) return;
+        if (event.kind === "session" && event.text && !event.isolated) {
+          const session = { id: event.text, executor: event.executor || activeExecutor, branchId };
+          setNativeSessions((items) => [session, ...items.filter((item) => item.id !== session.id)]);
+          return;
+        }
+        if (meeting) {
+          if (event.kind !== "meeting") return;
+          pending.meeting = [...(pending.meeting || []), event];
+          const turns = [...retainedTurns, { ...pending }];
+          setAnalysisTurns(turns);
+          storeTaskChat(conversationKey, { ...chat, turns });
+          return;
+        }
         const last = events.at(-1);
         if (event.kind === "delta" && last?.kind === "delta") last.text = (last.text || "") + event.text;
         else events.push(event);
@@ -1144,7 +1263,10 @@ function LocalWorkspace({
       const reply = proposal
         ? [payload.analysis, proposal.steps.map((step: string, index: number) => `${index + 1}. ${step}`).join("\n"), `验收：${proposal.acceptance}`, `转人工：${proposal.handoff}`].filter(Boolean).join("\n\n")
         : payload.analysis;
-      const nextTurns = [...retainedTurns, { input: input || goal, reply, executor: payload.executor_id, resumed: payload.resumed, observation: payload.observation, events: events.filter((event) => event.kind !== "delta").slice(-30) }];
+      const nextTurns = [...retainedTurns, { input: input || goal, reply, executor: payload.executor_id, resumed: payload.resumed,
+        participants: pending.participants, meeting: pending.meeting,
+        started_at: pending.started_at, finished_at: new Date().toISOString(), member_settings: pending.member_settings,
+        handoff_count: payload.handoff_count, observation: payload.observation, events: events.filter((event) => event.kind !== "delta").slice(-30) }];
       setAnalysisTurns(nextTurns);
       if (proposal) chat.proposal = proposal;
       if (payload.strategy_change) {
@@ -1571,14 +1693,6 @@ function LocalWorkspace({
     : currentExecution?.permission_mode === "workspace_write" ? "允许修改" : "只读分析";
   const executionIsActive = !!currentExecution && ["queued", "starting", "running", "stopping"].includes(currentExecution.status);
   const latestChatTurn = analysisTurns.at(-1);
-  const chatExecutorId = latestChatTurn ? latestChatTurn.executor : activeExecutor;
-  const chatExecutorName = executors.find((item) => item.id === chatExecutorId)?.name
-    ?? (chatExecutorId === "codex" ? "Codex CLI" : chatExecutorId || "AI");
-  const chatStatus = editingTurn ? "正在编辑"
-    : latestChatTurn?.delivery === "pending" ? "正在执行"
-    : latestChatTurn?.delivery === "failed" ? "回复未完成"
-    : latestChatTurn ? "已回复" : activeProject ? "等待发送" : "未选择项目";
-  const chatState = editingTurn ? "idle" : latestChatTurn?.delivery ?? (latestChatTurn ? "replied" : "idle");
   const solutionName = linkedStrategy ? linkedStrategy.path?.join(" / ") || linkedStrategy.name : syncedStrategyName;
   const runResult = executionResult?.execution_id === currentExecution?.id ? executionResult : null;
   const metricResult = currentExecution?.context?.metric_result;
@@ -1653,20 +1767,45 @@ function LocalWorkspace({
         <header>
           <div><span><Terminal size={17} /></span><div><b title={currentExecution?.title || "新任务"}>{currentExecution ? executionDisplayTitle(currentExecution.title, currentExecution) : "新任务"}</b><small title={activeProject?.path || ""}>{currentExecution ? `${activeProject?.name || "本地项目"} · ${executionStatusLabels[currentExecution.status]}` : activeProject ? `基于 ${activeProject.name} 创建任务` : "先选择本地项目，再描述任务"}</small></div></div>
           <div className="executor-switch">
-            {executors.map((executor) => (
-              <button key={executor.id} className={activeExecutor === executor.id ? "active" : ""}
-                disabled={!executor.available || workflowAiBusy}
-                title={!executor.available ? `未检测到 ${executor.name}，将自动重新检测` : workflowAiBusy ? "本轮对话正在执行，结束后可切换" : executor.description}
-                onClick={() => setActiveExecutor(executor.id)}>
-                <i className={executor.available ? "online" : ""} />{executor.name}
+            {executors.map((executor) => {
+              const session = branchSessions.find((item) => item.executor === executor.id);
+              return (
+              <button key={executor.id} className={participants.includes(executor.id) ? "active" : ""}
+                aria-pressed={participants.includes(executor.id)}
+                disabled={!executor.available || workflowAiBusy || restoringChat}
+                title={!executor.available ? `未检测到 ${executor.name}，将自动重新检测` : workflowAiBusy ? "本轮对话正在执行，结束后可切换" : session ? `会话 ID ${session.id}` : executor.description}
+                onClick={() => {
+                  if (taskPanel !== "chat") { setActiveExecutor(executor.id); setPeers([]); return; }
+                  if (executor.id === activeExecutor) {
+                    if (peers.length) { setActiveExecutor(peers[0]); setPeers(peers.slice(1)); }
+                  } else {
+                    setPeers(peers.includes(executor.id) ? peers.filter((id) => id !== executor.id) : [...peers, executor.id]);
+                  }
+                }}>
+                <i className={executor.available ? "online" : ""} />
+                <span>{executor.name}{session && <small>{session.id.slice(-8)}</small>}</span>
               </button>
-            ))}
+              );
+            })}
           </div>
         </header>
         <nav className="task-panel-tabs workspace-view-tabs" aria-label="任务工作区">
           <button type="button" className="btn" aria-pressed={taskPanel === "chat"} onClick={() => setTaskPanel("chat")}><Terminal size={13} />Chat</button>
           <button type="button" className="btn" aria-pressed={taskPanel === "card"} onClick={() => setTaskPanel("card")}><FileCheck2 size={13} />任务卡</button>
           <button type="button" className="btn" aria-pressed={taskPanel === "run"} disabled={!currentExecution} onClick={() => setTaskPanel("run")}><Activity size={13} />运行记录</button>
+          {taskPanel === "chat" && <button type="button" className="btn activity-toggle" aria-expanded={activityOpen}
+            onClick={() => setActivityOpen(!activityOpen)}>协作进度</button>}
+          {taskPanel === "chat" && meetingMode && <span className="native-session">头脑风暴 · {participants.length} 人
+            <button className="btn" disabled={workflowAiBusy} onClick={() => setPeers([])}>仅保留 {executors.find((item) => item.id === activeExecutor)?.name}</button>
+          </span>}
+          {taskPanel === "chat" && !meetingMode && nativeSession && <span className="native-session" title={nativeSession.id}>
+            {activeExecutor === "codex" && /^[a-f0-9-]{36}$/i.test(nativeSession.id)
+              ? <a href={`codex://threads/${nativeSession.id}`}>打开 Codex 会话</a>
+              : <span>已关联会话</span>}
+            <button type="button" className="btn" title="复制会话 ID" onClick={() => {
+              void navigator.clipboard.writeText(nativeSession.id).then(() => setTaskMessage("已复制会话 ID"), () => setTaskMessage(nativeSession.id));
+            }}>{nativeSession.id.slice(-8)}</button>
+          </span>}
         </nav>
         {currentExecution && taskPanel === "run" && <div className="run-record" key={currentExecution.id}>
           <section className="run-section run-summary">
@@ -1835,13 +1974,14 @@ function LocalWorkspace({
                 <h3>想解决什么问题？</h3>
                 <p>告诉 AI 你看到的现象、想达到的结果，或者手头有哪些样本。</p>
               </div>}
-              {analysisTurns.map((turn, index) => <div className="task-analysis-turn" key={index}>
+              {analysisTurns.map((turn, index) => <div className="task-analysis-turn" key={index} data-turn={index}>
                 <div className="task-analysis-user">
                   <p>{turn.input}</p>
                   <button type="button" className="chat-edit-message" disabled={workflowAiBusy || turn.delivery === "pending"} onClick={() => editChatTurn(index)}>编辑重发</button>
                 </div>
                 <div className="task-analysis-ai">
-                  <small>{executors.find((item) => item.id === turn.executor)?.name ?? (turn.executor === "codex" ? "Codex CLI" : turn.executor || "AI 分析")}{turn.resumed ? " · 已续接会话" : ""}</small>
+                  {turn.participants ? <><small>头脑风暴 · {turn.participants.length} 人</small><MeetingHistory turn={turn} executors={executors} /></> :
+                    <small>{executors.find((item) => item.id === turn.executor)?.name ?? (turn.executor === "codex" ? "Codex CLI" : turn.executor || "AI 分析")}{turn.resumed ? " · 已续接会话" : ""}{turn.handoff_count ? ` · 补充 ${turn.handoff_count} 轮对话` : ""}</small>}
                   <ChatExecutionEvents turn={turn} />
                   {turn.observation && <div className="chat-observation">
                     <ObservationText sample={turn.observation} />
@@ -1852,9 +1992,9 @@ function LocalWorkspace({
                     }}>设置触发条件</button>}
                   </div>}
                   {turn.delivery && turn.events?.at(-1)?.kind === "delta" && <ChatReply text={turn.events.at(-1)?.text || ""} />}
-                  {turn.delivery === "pending" && turn.events?.at(-1)?.kind !== "delta" && <small role="status">正在等待回复…</small>}
+                  {turn.delivery === "pending" && !turn.participants && turn.events?.at(-1)?.kind !== "delta" && <small role="status">正在等待回复…</small>}
                   {turn.delivery === "failed" && <small role="alert">{turn.error || "发送失败，可以编辑重发"}</small>}
-                  {!turn.delivery && <ChatReply text={turn.reply} />}
+                  {!turn.delivery && !turn.meeting?.some((entry) => entry.stage === "待确认" && entry.text === turn.reply) && <ChatReply text={turn.reply} />}
                 </div>
               </div>)}
               {pendingSolution && !editingTurn && <section className="task-chat-strategy-change">
@@ -1925,13 +2065,14 @@ function LocalWorkspace({
                   }}>停止本轮</button>}
                   <button type="button" className="btn" disabled={!!editingTurn || workflowAiBusy || !analysisTurns.some((turn) => !turn.delivery)} onClick={() => void analyzeWorkflow("task")}>整理任务卡</button>
                   {linkedStrategy && <button type="button" className="btn" disabled={!!editingTurn || workflowAiBusy || !analysisTurns.some((turn) => !turn.delivery)} onClick={() => void analyzeWorkflow("solution")}>整理方案变更</button>}
-                  <button type="submit" className="btn primary" disabled={!activeProject || removingProject || workflowAiBusy || !analysisMessage.trim() || !executors.some((item) => item.id === activeExecutor && item.available)}>
-                    <Send size={14} />{editingTurn ? "确认重发" : "发送"}{fullAuthorization || permissionMode === "workspace_write" ? "并允许修改" : ""}
+                  <button type="submit" className="btn primary" disabled={!activeProject || removingProject || workflowAiBusy || restoringChat || !analysisMessage.trim() || !participants.every((id) => executors.some((item) => item.id === id && item.available))}>
+                    <Send size={14} />{editingTurn ? "确认重发" : meetingMode ? "发起讨论" : "发送"}{fullAuthorization || permissionMode === "workspace_write" ? meetingMode ? " · 独立副本" : "并允许修改" : ""}
                   </button>
                 </div>
               </form>
               <div className="chat-permission-row">
                 {executionPermissionControls}
+                {meetingMode && <small>并行分工 · 写入仅限独立副本</small>}
                 {publishedMonitors.length > 0 && <label className="chat-model-setting">监控
                     <select aria-label="本轮监控服务" value={monitorId} disabled={workflowAiBusy} onChange={(event) => {
                       setMonitorId(event.target.value);
@@ -1943,37 +2084,47 @@ function LocalWorkspace({
                   </label>}
                 {reportSelected && <ReportSelector {...report} disabled={workflowAiBusy} change={(query, at) => setReport({ query, at })} />}
                 {monitors.error && <small>{monitors.error}</small>}
-                {activeExecutor === "codex" && <>
+                <label><input type="checkbox" checked={attachChatContext} onChange={(event) => setAttachChatContext(event.target.checked)} disabled={!currentExecution} /> 本轮附带已保存的任务与方案</label>
+                <details className="member-settings">
+                  <summary><b>本轮设置</b>
+                    {participants.map((id) => <span key={id}>{id === "codex" ? `Codex · ${codexModel || "默认"} / ${codexEffort || "默认"}`
+                      : id === "claude" ? `CC · ${claudeModel || "默认"} / ${claudeEffort || "默认"}` : "DSH · 本地配置"}</span>)}
+                  </summary>
+                  <fieldset disabled={workflowAiBusy}>
+                {participants.includes("codex") && <div className="member-settings-row">
+                  <b>Codex</b>
                   <label className="chat-model-setting">模型 {codexCatalogFailed
                     ? <input value={codexModel} onChange={(event) => { setCodexModel(event.target.value); setCodexEffort(""); }} placeholder="默认或输入模型 ID" maxLength={100} />
-                    : <select value={codexModel} onChange={(event) => { setCodexModel(event.target.value); setCodexEffort(""); }}>
+                    : <select aria-label="Codex 模型" value={codexModel} onChange={(event) => { setCodexModel(event.target.value); setCodexEffort(""); }}>
                       <option value="">Codex 默认</option>
                       {codexModels.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
                     </select>}</label>
                   <label className="chat-model-setting">推理强度
-                    <select value={codexEffort} onChange={(event) => setCodexEffort(event.target.value)} disabled={!codexEfforts.length}>
-                      <option value="">默认</option>
+                    <select aria-label="Codex 推理强度" value={codexEffort} onChange={(event) => setCodexEffort(event.target.value)} disabled={!codexEfforts.length}>
+                      <option value="">默认{selectedCodexModel?.default_effort && ` · ${selectedCodexModel.default_effort}`}</option>
                       {codexEfforts.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
                     </select>
                   </label>
                   {codexCatalogFailed && <small>模型列表读取失败，可沿用 Codex 默认配置。</small>}
-                </>}
-                {activeExecutor === "claude" && <>
+                </div>}
+                {participants.includes("claude") && <div className="member-settings-row">
+                  <b>Claude Code</b>
                   <label className="chat-model-setting">模型
-                    <select value={claudeModel} onChange={(event) => setClaudeModel(event.target.value)}>
+                    <select aria-label="Claude Code 模型" value={claudeModel} onChange={(event) => setClaudeModel(event.target.value)}>
                       <option value="">Claude 默认</option>
                       {["sonnet", "opus", "haiku"].map((model) => <option key={model} value={model}>{model}</option>)}
                     </select>
                   </label>
                   <label className="chat-model-setting">推理强度
-                    <select value={claudeEffort} onChange={(event) => setClaudeEffort(event.target.value)}>
+                    <select aria-label="Claude Code 推理强度" value={claudeEffort} onChange={(event) => setClaudeEffort(event.target.value)}>
                       <option value="">默认</option>
                       {["low", "medium", "high", "xhigh", "max"].map((effort) => <option key={effort} value={effort}>{effort}</option>)}
                     </select>
                   </label>
-                </>}
-                {activeExecutor === "dsh" && <small>模型与推理强度由 DSH 配置</small>}
-                <label><input type="checkbox" checked={attachChatContext} onChange={(event) => setAttachChatContext(event.target.checked)} disabled={!currentExecution} /> 本轮附带已保存的任务与方案</label>
+                </div>}
+                {participants.includes("dsh") && <div className="member-settings-row"><b>DSH</b><small>模型与推理强度由 DSH 本地配置管理</small></div>}
+                  </fieldset>
+                </details>
               </div>
             </div>
           </div>}
@@ -1982,25 +2133,35 @@ function LocalWorkspace({
 
       <div className="pane-resizer right" role="separator" aria-label="调整信息面板宽度" onPointerDown={(event) => resizePane(event, "right")} />
 
-      <aside className="workspace-context" aria-label="本轮状态">
-        <header><b>本轮状态</b></header>
-        <section className="task-context-progress">
-          <h3><Activity size={15} />进度与结果</h3>
+      <aside className={`workspace-context${activityOpen ? " activity-open" : ""}`} aria-label="本轮状态">
+        <header><b>{taskPanel === "chat" ? "对话记录" : "本轮状态"}</b>
+          <button className="btn activity-toggle" onClick={() => setActivityOpen(false)}>关闭</button>
+        </header>
+        {taskPanel === "chat" && <ChatActivity key={taskChatKey} turns={analysisTurns} executors={executors}
+          jump={(index, stage) => {
+            setActivityOpen(false);
+            const turn = chatHistoryRef.current?.querySelector<HTMLElement>(`[data-turn="${index}"]`);
+            const entry = stage && Array.from(turn?.querySelectorAll<HTMLDetailsElement>("[data-stage]") || [])
+              .find((item) => item.dataset.stage === stage);
+            if (entry) entry.open = true;
+            (entry || turn)?.scrollIntoView({ block: "start" });
+          }} />}
+        {currentExecution && currentExecution.status !== "draft" && <section className="task-context-progress">
+          <h3><Activity size={15} />任务运行</h3>
           <dl className="task-context-status" role="status">
-            <div><dt>{chatExecutorName}</dt><dd data-state={chatState}>{chatStatus}</dd></div>
-            {currentExecution && currentExecution.status !== "draft" && <div>
+            <div>
               <dt>任务运行</dt><dd data-state={needsHandoff ? "failed" : currentExecution.status}>{needsHandoff ? "待人工" : executionStatusLabels[currentExecution.status]}</dd>
-            </div>}
+            </div>
           </dl>
           {metricResult && <div className="task-context-result">
             <b>{metricResult.passed ? "指标验收通过" : metricResult.value != null ? "指标未通过" : "指标未核验"}</b>
             {metricResult.detail !== needsHandoff && <p>{metricResult.detail}</p>}
           </div>}
-          {runTrigger && currentExecution?.status !== "draft" && <MonitorStatus rule={runTrigger} check={monitorCheck} />}
+          {runTrigger && <MonitorStatus rule={runTrigger} check={monitorCheck} />}
           {runResult && <p>本次修改 {runResult.changed_by_execution?.length ?? runResult.newly_changed_files.length} 个文件{runResult.exit_code != null ? ` · 退出码 ${runResult.exit_code}` : ""}</p>}
-          {currentExecution && currentExecution.status !== "draft" && !needsHandoff && !runIssue && !showSolutionFollowUp && taskPanel !== "run" &&
+          {!needsHandoff && !runIssue && !showSolutionFollowUp && taskPanel !== "run" &&
             <button type="button" className="btn" onClick={() => setTaskPanel("run")}>查看运行记录</button>}
-        </section>
+        </section>}
         {(needsHandoff || runIssue || blockedPreflight || chatFailure || hasChatSuggestion || showSolutionFollowUp) && <section className="task-context-next">
           <h3><CircleAlert size={15} />下一步</h3>
           {(needsHandoff || runIssue) && <div className="task-context-item">
@@ -2038,12 +2199,11 @@ function LocalWorkspace({
           </div>}
         </section>}
         {activeProject && <section className="task-detail-summary">
-          <h3><GitBranch size={15} />关联方案</h3>
-          <p className="task-context-solution">{solutionName || "未关联方案"}</p>
-          {candidateResult && <p>{candidateResult.detail}</p>}
-          {!candidateResult && currentExecution?.context?.strategy_candidate && <p>本任务使用方案候选</p>}
           <details className="task-context-disclosure" key={taskChatKey}>
-            <summary>上下文与配置资源{detailResources.length > 0 ? ` · ${detailResources.length} 项` : ""}</summary>
+            <summary>方案与资源{detailResources.length > 0 ? ` · ${detailResources.length} 项` : ""}</summary>
+            <p className="task-context-solution">{solutionName || "未关联方案"}</p>
+            {candidateResult && <p>{candidateResult.detail}</p>}
+            {!candidateResult && currentExecution?.context?.strategy_candidate && <p>本任务使用方案候选</p>}
             <dl>
               <dt>项目</dt><dd title={activeProject.path}>{activeProject.name}</dd>
               <dt>Chat 权限</dt><dd>{chatPermission}</dd>
@@ -5558,7 +5718,6 @@ function FavoriteTools() {
   const filteredAvailable = search.result?.items || [];
   const pickerTypes = [...new Set([...Object.keys(search.result?.type_counts || {}), ...(pickerType ? [pickerType] : [])])].sort();
   const pickerGroups = (pickerType ? [pickerType] : pickerTypes).map((type) => ({ type, items: filteredAvailable.filter((item) => item.type === type) })).filter((group) => group.items.length);
-  const iconFor = (type: string) => ({ 模型: WandSparkles, 算法: Boxes, 脚本: FileInput, 工具: Workflow, 服务: Server }[type] || Workflow);
   async function loadToolSet() {
     setLoading(true);
     const toolResponse = await fetch("/api/tool-set");
@@ -5627,28 +5786,8 @@ function FavoriteTools() {
       {loading && <section className="browser-empty"><RefreshCw className="spin" /><b>正在读取工具集</b></section>}
       {!loading && !tools.length && <section className="browser-empty"><Workflow size={24} /><b>工具集为空</b><span>从能力中心添加已发布能力后，可供流程或 llm_agent 选择。</span></section>}
       <div className="capability-grid tool-set-capability-grid">
-        {tools.map((tool, i) => {
-          const Icon = iconFor(tool.type);
-          const typeClass = capabilityTypeClass[tool.type] || "other";
-          return (
-          <article className={`capability-card type-${typeClass} ${selectedIds.includes(tool.id) ? "selected" : ""}`} onClick={() => toggleSelected(tool.id)} key={tool.id}>
-            <header>
-              <i className={`cap-icon type-${typeClass}`}>
-                <Icon size={18} />
-              </i>
-              <span className={`cap-type-badge type-${typeClass}`}>{tool.type}</span>
-              <label title="选择工具" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={selectedIds.includes(tool.id)} onChange={() => toggleSelected(tool.id)} /></label>
-            </header>
-            <h3>{tool.name}</h3>
-            <code>{tool.invocation || "待配置调用方式"}</code>
-            <p>{tool.summary || tool.project_summary || "能力中心未填写说明"}</p>
-            <div className="candidate-tags">{tool.categories?.map((tag) => <em key={tag} style={categoryTagStyle(tag)}>{tag}</em>)}</div>
-            <footer>
-              <span>{tool.status === "published" ? "已发布" : "已停用"}</span>
-              <em>供流程 / llm_agent 选择</em>
-            </footer>
-          </article>
-        )})}
+        {tools.map(tool => <CapabilityCard key={tool.id} item={tool} selected={selectedIds.includes(tool.id)}
+          select={() => toggleSelected(tool.id)} actions={<em>供流程 / llm_agent 选择</em>} />)}
       </div>
       {picker && <div className="import-backdrop" onMouseDown={() => setPicker(false)}>
         <section className="cap-picker" onMouseDown={(event) => event.stopPropagation()}>
@@ -5874,6 +6013,8 @@ function CapabilityDraftReview({ refresh }: { refresh: boolean }) {
 }
 function CapabilityGallery() {
   const [group, setGroup] = useState("");
+  const [sourceId, setSourceId] = useState("");
+  const [asNew, setAsNew] = useState(false);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<StoredCapability | null>(null);
   const [source, setSource] = useState<CapabilitySource>("github");
@@ -5884,11 +6025,16 @@ function CapabilityGallery() {
   const [page, setPage] = useState(0);
   const [actionError, setActionError] = useState("");
   const pageSize = 20;
-  const { result, loading, error, refresh } = useCapabilitySearch({ query, status: status || "published,disabled", kind: filter === "全部" ? "" : filter, purpose, group, page, pageSize });
+  const { result, loading, error, refresh } = useCapabilitySearch({ query, status: status || "published,disabled", kind: filter === "全部" ? "" : filter, purpose, group, page, pageSize, sourceId });
   const published = result?.items || [];
   const total = result?.total || 0;
   const capabilityTypes = ["模型", "算法", "脚本", "工具", "服务"];
-  const iconFor = (type: string) => ({ 模型: WandSparkles, 算法: Boxes, 脚本: FileInput, 工具: Settings, 服务: Server }[type] || Workflow);
+  const groupByType = filter === "全部" && !query.trim() && !sourceId;
+  const sections = groupByType
+    ? [...new Set(published.map(item => item.type))].map(type => ({
+        type, items: published.filter(item => item.type === type),
+      }))
+    : [{ type: "", items: published }];
   async function remove(id: string) {
     if (!window.confirm("确定将这个能力移入已删除？之后可在审核清单中恢复。")) return;
     try {
@@ -5899,19 +6045,33 @@ function CapabilityGallery() {
       refresh();
     } catch { setActionError("移除能力失败，请重试。"); }
   }
-  const capabilityCard = (item: StoredCapability) => { const Icon = iconFor(item.type); const typeClass = capabilityTypeClass[item.type] || "other"; return (
-    <article className={`capability-card type-${typeClass}`} key={item.id}>
-      <header><i className={`cap-icon type-${typeClass}`}><Icon size={18} /></i><span className={`cap-type-badge type-${typeClass}`}>{item.type}</span><button title="删除能力" onClick={() => remove(item.id)}><X size={13} /></button></header>
-      <h3>{item.name}</h3><code>{item.invocation || "待配置调用方式"}</code><p>{item.summary}</p>
-      {item.runtime && <small className="capability-runtime">{item.runtime}</small>}
-      {Boolean(item.matched_fields?.length) && <small className="capability-runtime">匹配 · {item.matched_fields?.join("、")}</small>}
-      <div className="candidate-tags">{item.categories?.map((tag) => <em key={tag} style={categoryTagStyle(tag)}>{tag}</em>)}</div>
-      {Boolean(item.purposes?.length) && <div className="capability-purpose-tags">{item.purposes?.map((tag) =>
-        <button type="button" key={tag} onClick={() => { setPurpose(tag); setPage(0); }}>{tag}</button>
-      )}</div>}
-      <footer><span>{item.status === "published" ? "已发布" : "已停用"}</span><button onClick={() => setEditing(item)}>编辑配置 <ChevronRight size={13} /></button></footer>
-    </article>
-  ); };
+  function showConfigurations(item: StoredCapability) {
+    setSourceId(item.source_id || item.id);
+    setPage(0);
+    setQuery("");
+    setGroup("");
+    setPurpose("");
+    setFilter("全部");
+    setStatus("");
+  }
+  function closeEditor(saved = false) {
+    if (saved && asNew && editing) showConfigurations(editing);
+    setEditing(null);
+    refresh();
+  }
+  const capabilityCard = (item: StoredCapability) => <CapabilityCard key={item.id} item={item}
+    notes={item.redis_images?.notes || item.monitor?.notes || item.cli?.notes}
+    service={item.redis_images || item.monitor ? {
+      kind: item.redis_images ? "redis" : "monitor", connection: item.source_location, script: item.service_script,
+    } : undefined}
+    location={item.redis_images ? item.storage_root + "\\大类\\question\\版本" : item.monitor ? undefined : item.source_location}
+    pending={!!item.redis_images && !item.redis_images.key_template || !!item.monitor && !item.source_location}
+    edit={() => { setAsNew(false); setEditing(item); }} remove={() => remove(item.id)}
+    duplicate={() => { setAsNew(true); setEditing(item); }}
+    filterPurpose={tag => { setPurpose(tag); setPage(0); }}>
+    {!sourceId && (item.configuration_count || 0) > 1 &&
+      <button className="btn" onClick={() => showConfigurations(item)}>同源配置 · {item.configuration_count} 组</button>}
+  </CapabilityCard>;
   return (
     <div className="stack">
       <section className="capability-intro">
@@ -5953,12 +6113,16 @@ function CapabilityGallery() {
         </select></label>
         <span role="status">{loading ? "查询中…" : result ? `找到 ${total} 项` : ""}</span>
       </section>
+      {sourceId && <div className="capability-purpose-description">同源配置 <button className="btn" onClick={() => { setSourceId(""); setPage(0); }}>查看全部能力</button></div>}
       {purpose && result && <p className="capability-purpose-description">{result.purposes.find((item) => item.label === purpose)?.summary}</p>}
       {(error || actionError) && <p role="alert">{error || actionError} {error && <button type="button" className="btn" onClick={refresh}>重试</button>}</p>}
-      <div className="capability-grid">
-        {published.map(capabilityCard)}
-        {result && !published.length && <div className="capability-empty"><Boxes size={22} /><b>暂无匹配能力</b><span>可以更换关键词或清除筛选。</span></div>}
-      </div>
+      {sections.map(({ type, items }) => <section className="capability-section" key={type || "results"}>
+        {type && <h3>{type} <span>{result?.type_counts[type]}</span></h3>}
+        <div className={`capability-grid${items.length && items.every(item => item.type === "服务") ? " service-grid" : ""}`}>
+          {items.map(capabilityCard)}
+        </div>
+      </section>)}
+      {result && !published.length && <div className="capability-empty"><Boxes size={22} /><b>暂无匹配能力</b><span>可以更换关键词或清除筛选。</span></div>}
       {result && <CapabilitySearchPaging page={page} pageSize={pageSize} total={total} onChange={setPage} />}
       {open && (
         <CapabilityImport
@@ -5967,19 +6131,21 @@ function CapabilityGallery() {
           close={() => { setOpen(false); refresh(); }}
         />
       )}
-      {editing?.monitor && <MonitorEditor item={{ ...editing.monitor, id: editing.id, name: editing.name, url: editing.source_location, status: editing.status === "published" ? "published" : "disabled" }}
-        close={() => { setEditing(null); refresh(); }} />}
-      {editing && !editing.monitor && <CapabilityEditor item={editing} purposeOptions={result?.purposes.filter((item) => item.label !== "未归类") || []}
-        close={() => setEditing(null)} saved={async () => { setEditing(null); refresh(); }} />}
+      {editing?.monitor && <MonitorEditor asNew={asNew} item={{ ...editing.monitor, id: editing.id, name: editing.name, url: editing.source_location, status: editing.status === "published" ? "published" : "disabled" }}
+        close={() => closeEditor()} saved={() => closeEditor(true)} />}
+      {editing?.redis_images && <RedisImageEditor asNew={asNew} id={editing.id} name={editing.name} config={editing.redis_images}
+        enabled={editing.status === "published"} close={() => closeEditor()} saved={() => closeEditor(true)} />}
+      {editing && !editing.monitor && !editing.redis_images && <CapabilityEditor item={editing} purposeOptions={result?.purposes.filter((item) => item.label !== "未归类") || []}
+        asNew={asNew} close={() => closeEditor()} saved={() => closeEditor(true)} />}
     </div>
   );
 }
 
-function CapabilityEditor({ item, purposeOptions, close, saved }: {
-  item: StoredCapability; purposeOptions: { label: string; summary: string }[]; close: () => void; saved: () => Promise<void>;
+function CapabilityEditor({ item, purposeOptions, close, saved, asNew }: {
+  item: StoredCapability; purposeOptions: { label: string; summary: string }[]; close: () => void; saved: () => void; asNew: boolean;
 }) {
   const [form, setForm] = useState({
-    name: item.name,
+    name: asNew ? "" : item.name,
     type: item.type,
     summary: item.summary || "",
     invocation: item.invocation || "",
@@ -6028,8 +6194,8 @@ function CapabilityEditor({ item, purposeOptions, close, saved }: {
   async function save() {
     if (!form.name.trim()) { setError("能力名称不能为空"); return; }
     setBusy(true); setError("");
-    const response = await fetch(`/api/capabilities/${item.id}`, {
-      method: "PATCH",
+    const response = await fetch(`/api/capabilities/${item.id}${asNew ? "/configurations" : ""}`, {
+      method: asNew ? "POST" : "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         name: form.name.trim(), type: form.type, summary: form.summary.trim(), invocation: form.invocation.trim(), runtime: form.runtime.trim(),
@@ -6040,17 +6206,16 @@ function CapabilityEditor({ item, purposeOptions, close, saved }: {
     if (!response.ok) { const body = await response.json().catch(() => ({})); setError(body.detail || "保存失败"); setBusy(false); return; }
     await saved();
   }
-  return <div className="import-backdrop" onMouseDown={close}>
-    <section className="capability-editor" onMouseDown={(event) => event.stopPropagation()}>
-      <header><span><small>能力配置</small><h2>编辑能力</h2><p>修改能力定义与调度元数据，来源关系保持不变。</p></span><button onClick={close}><X size={16} /></button></header>
-      <div className="capability-editor-body">
-        <div className="capability-editor-grid">
-          <label><span>能力名称</span><input value={form.name} onChange={(event) => change("name", event.target.value)} /></label>
-          <label><span>能力类型</span><select value={form.type} onChange={(event) => change("type", event.target.value)}>{["模型", "算法", "脚本", "工具", "服务"].map((type) => <option key={type}>{type}</option>)}</select></label>
-          <label><span>调用方式</span><input value={form.invocation} onChange={(event) => change("invocation", event.target.value)} placeholder="CLI、Python、HTTP API..." /></label>
-          <label><span>运行环境</span><input value={form.runtime} onChange={(event) => change("runtime", event.target.value)} placeholder="Python 3.12、Node.js..." /></label>
-        </div>
-        <label><span>能力说明</span><textarea value={form.summary} onChange={(event) => change("summary", event.target.value)} rows={3} /></label>
+  return <CapabilityDialog title={asNew ? "另存配置" : "编辑能力"} sourceName={asNew ? item.name : undefined} busy={busy} close={close}
+    actions={<button className="btn primary" disabled={busy || !form.name.trim()} onClick={save}>{busy ? "保存中…" : asNew ? "保存新配置" : "保存配置"}</button>}>
+      <CapabilityFields disabled={busy} fields={[
+        { ...nameField, value: form.name, onChange: value => change("name", value) },
+        { name: "type", label: "能力类型", value: form.type, onChange: value => change("type", value),
+          options: ["模型", "算法", "脚本", "工具", "服务"].map(value => ({ label: value, value })) },
+        { name: "invocation", label: "调用方式", value: form.invocation, onChange: value => change("invocation", value), placeholder: "CLI、Python、HTTP API..." },
+        { name: "runtime", label: "运行环境", value: form.runtime, onChange: value => change("runtime", value), placeholder: "Python 3.12、Node.js..." },
+        { name: "summary", label: "能力说明", type: "textarea", wide: true, value: form.summary, onChange: value => change("summary", value) },
+      ]} />
         {showCli && <fieldset className="cli-guide" disabled={busy}>
           <legend>CLI 调用说明</legend>
           <label><span>本地工作目录</span><input value={form.cli.workdir} onChange={(event) => changeCli("workdir", event.target.value)}
@@ -6064,7 +6229,7 @@ function CapabilityEditor({ item, purposeOptions, close, saved }: {
             <label><span>执行影响</span><textarea rows={2} value={form.cli.effects} onChange={(event) => changeCli("effects", event.target.value)} placeholder="写入位置、覆盖规则、外部请求" /></label>
             <label><span>验收条件</span><textarea rows={2} value={form.cli.success} onChange={(event) => changeCli("success", event.target.value)} placeholder="退出码、预期产物及检查方法" /></label>
           </div>
-          <label><span>业务备注</span><textarea rows={2} value={form.cli.notes} onChange={(event) => changeCli("notes", event.target.value)} placeholder="适用场景和限制，凭据只填写配置方式" /></label>
+          <CapabilityFields fields={[{ ...notesField, value: form.cli.notes, onChange: value => changeCli("notes", value) }]} />
         </fieldset>}
         <label><span>分类标签</span><input value={form.categories} onChange={(event) => change("categories", event.target.value)} placeholder="使用逗号分隔，例如：图像处理，数据清洗" /></label>
         {purposeOptions.length > 0 && <fieldset className="capability-purpose-editor">
@@ -6081,27 +6246,10 @@ function CapabilityEditor({ item, purposeOptions, close, saved }: {
           <div className="capability-source-readonly"><span>接入来源</span><b>{item.source_type}</b><code title={item.source_location}>{item.source_location}</code><small>来源标识只读，重新接入时用于识别同一能力。</small></div>
         </div>
         {error && <div className="capability-editor-error"><CircleAlert size={14} />{error}</div>}
-      </div>
-      <footer><button className="btn" onClick={close}>取消</button><button className="btn primary" disabled={busy} onClick={save}>{busy ? "保存中..." : "保存修改"}</button></footer>
-    </section>
-  </div>;
+  </CapabilityDialog>;
 }
 
 type CapabilitySource = "github" | "local" | "mcp" | "skill" | "client" | "service";
-const capabilityTypeClass: Record<string, string> = { 模型: "model", 算法: "algorithm", 脚本: "script", 工具: "tool", 服务: "service" };
-const categoryPalette = [
-  { background: "#e8f2eb", color: "#286b47", borderColor: "#cfe1d5" },
-  { background: "#e9f0f8", color: "#38688f", borderColor: "#cedcea" },
-  { background: "#fff1df", color: "#98601d", borderColor: "#eed8ba" },
-  { background: "#f0eaf6", color: "#70528a", borderColor: "#ded0ea" },
-  { background: "#f9e9ec", color: "#9a4e5e", borderColor: "#ebced5" },
-  { background: "#e6f3f2", color: "#28716d", borderColor: "#c8e2df" },
-];
-function categoryTagStyle(label: string): React.CSSProperties {
-  let hash = 0;
-  for (const character of label) hash = ((hash << 5) - hash + character.charCodeAt(0)) | 0;
-  return categoryPalette[Math.abs(hash) % categoryPalette.length];
-}
 type CapabilityCandidate = {
   cli?: { workdir: string; command: string; effects: string; success: string; notes: string; evidence: string };
   name: string;
@@ -6120,6 +6268,11 @@ type CapabilityCandidate = {
 };
 type StoredCapability = CapabilityCandidate & {
   monitor?: Pick<Monitor, "field" | "token_env" | "version" | "kind" | "has_key" | "notes">;
+  redis_images?: RedisImageConfig;
+  storage_root?: string;
+  service_script?: string;
+  source_id?: string;
+  configuration_count?: number;
   id: string;
   status: "draft" | "published" | "disabled" | "deleted";
   source_type: CapabilitySource;
@@ -6137,7 +6290,8 @@ interface CapabilitySearchResult {
   purposes: { label: string; summary: string; count: number }[];
 }
 
-function useCapabilitySearch({ query = "", status = "published", kind = "", purpose = "", group = "", page = 0, pageSize = 20, enabled = true, excludeToolSet = false }: {
+function useCapabilitySearch({ query = "", status = "published", kind = "", purpose = "", group = "", page = 0, pageSize = 20, enabled = true, excludeToolSet = false, sourceId = "" }: {
+  sourceId?: string;
   query?: string; status?: string; kind?: string; purpose?: string; group?: string; page?: number; pageSize?: number; enabled?: boolean; excludeToolSet?: boolean;
 } = {}) {
   const [revision, setRevision] = useState(0);
@@ -6145,6 +6299,7 @@ function useCapabilitySearch({ query = "", status = "published", kind = "", purp
   const params = new URLSearchParams({ q: query.trim(), kind, purpose, group, offset: String(page * pageSize), limit: String(pageSize) });
   status.split(",").forEach((value) => params.append("status", value));
   if (excludeToolSet) params.set("exclude_tool_set", "true");
+  if (sourceId) params.set("source_id", sourceId);
   const url = `/api/capabilities/search?${params}`;
   const requestKey = `${url}#${revision}`;
   useEffect(() => {
@@ -6198,6 +6353,7 @@ function CapabilityImport({
   const [error, setError] = useState("");
   const [result, setResult] = useState<null | { analysis_mode: string; inventory: { name: string; file_count: number; extensions: Record<string, number>; entry_candidates: string[] }; analysis: { project_name: string; project_summary: string; project_kind: string; capabilities: CapabilityCandidate[] } }>(null);
   const [imported, setImported] = useState(false);
+  const serviceImport = result?.analysis_mode === "服务入口识别";
   const [directoryOpen, setDirectoryOpen] = useState(false);
   const [directoryPath, setDirectoryPath] = useState("");
   const [directoryParent, setDirectoryParent] = useState<string | null>(null);
@@ -6300,7 +6456,7 @@ function CapabilityImport({
               </select>
             </label>
           </div>}
-          {!manifest && <div className="auto-category-note"><WandSparkles size={14} /><span><b>入口优先分析</b><small>启动文件、CLI 和公开服务入口优先；测试、示例与普通文档只作为证据</small></span></div>}
+          {!manifest && <div className="auto-category-note"><WandSparkles size={14} /><span><b>入口优先分析</b><small>{source === "local" ? "本地 toolkit 自动识别服务入口。扫描普通脚本时选择「脚本」。" : "启动文件、CLI 和公开服务入口优先；测试、示例与普通文档只作为证据"}</small></span></div>}
           {!manifest && !result && <div className="parse-hint">
             <Workflow size={15} />
             <span>
@@ -6321,7 +6477,7 @@ function CapabilityImport({
           <button className="btn" onClick={close}>
             取消
           </button>
-          {!result ? <button className="btn primary" disabled={!location.trim() || busy} onClick={analyzeSource}>{busy ? "分析中..." : !manifest && aiSettings.configured ? "AI 分析来源" : "扫描来源"}</button> : <button className="btn primary" disabled={!result.analysis.capabilities.length || busy || imported} onClick={confirmImport}>{busy ? "保存中..." : "保存到预备清单"}</button>}
+          {!result ? <button className="btn primary" disabled={!location.trim() || busy} onClick={analyzeSource}>{busy ? "分析中..." : !manifest && aiSettings.configured && source !== "local" ? "AI 分析来源" : "扫描来源"}</button> : <button className="btn primary" disabled={!result.analysis.capabilities.length || busy || imported} onClick={confirmImport}>{busy ? "保存中..." : serviceImport ? "加载服务卡" : "保存到预备清单"}</button>}
         </footer>
         {directoryOpen && <div className="cap-directory-browser"><header><span><small>本地目录</small><b>{directoryPath || "此电脑"}</b></span><button onClick={() => setDirectoryOpen(false)}><X size={14} /></button></header><nav><button className="btn" disabled={!directoryParent} onClick={() => directoryParent && browseCapabilityDirectory(directoryParent)}><ChevronLeft size={13} />上一级</button><button className="btn" onClick={() => browseCapabilityDirectory()}><HardDrive size={13} />磁盘</button></nav><div>{!directoryPath ? directoryRoots.map((root) => <button onClick={() => browseCapabilityDirectory(root)} key={root}><HardDrive size={14} /><span>{root}</span><ChevronRight size={13} /></button>) : directoryEntries.length ? directoryEntries.map((entry) => <button onClick={() => browseCapabilityDirectory(entry.path)} key={entry.path}><Folder size={14} /><span>{entry.name}</span><ChevronRight size={13} /></button>) : <p>当前目录没有子目录</p>}</div><footer><code>{directoryPath || "请选择目录"}</code><button className="btn primary" disabled={!directoryPath} onClick={() => { setLocation(directoryPath); setDirectoryOpen(false); }}>选择此目录</button></footer></div>}
       </section>

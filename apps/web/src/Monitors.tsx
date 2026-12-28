@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Activity, Plus, X } from "lucide-react";
+import { Plus } from "lucide-react";
+import { CapabilityCard, CapabilityDialog, CapabilityFields, nameField, notesField } from "./CapabilityUI";
 
 export interface Monitor {
   id: string;
@@ -117,25 +118,32 @@ export function ReportSelector({ query, at, change, disabled }: {
   </div>;
 }
 
-export function MonitorEditor({ item, close }: { item?: Monitor; close: () => void }) {
+export function MonitorEditor({ item, close, saved, asNew = false }: {
+  item?: Monitor; close: () => void; saved?: () => void; asNew?: boolean;
+}) {
   const [usage, setUsage] = useState(item?.kind === "usage");
   const [key, setKey] = useState("");
-  const [config, setConfig] = useState({ name: item?.name || "", url: item?.url || "", field: item?.field || "", token_env: item?.token_env || "", notes: item?.notes || "" });
+  const [reuse, setReuse] = useState(false);
+  const [config, setConfig] = useState({ name: asNew ? "" : item?.name || "", url: item?.url || "", field: item?.field || "", token_env: item?.token_env || "", notes: item?.notes || "" });
   const [sample, setSample] = useState<Observation>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const field = (key: keyof typeof config, label: string, placeholder: string) => <label>{label}
-    <input value={config[key]} placeholder={placeholder} disabled={busy} onChange={(event) => {
-      setConfig({ ...config, [key]: event.target.value });
-      setSample(undefined);
-      setError("");
-    }} />
-  </label>;
+  const change = (event: React.FormEvent<HTMLDivElement>) => {
+    const field = event.target as HTMLInputElement;
+    if (field.name === "reuse_credentials") setReuse(field.checked);
+    else if (field.name === "api_key") setKey(field.value);
+    else setConfig({ ...config, [field.name]: field.value });
+    setSample(undefined);
+    setError("");
+  };
   const submit = async (preview: boolean) => {
     setBusy(true);
     setError("");
     setSample(undefined);
-    const query = item ? "?" + new URLSearchParams({ monitor_id: item.id, version: item.version }) : "";
+    const query = item ? "?" + new URLSearchParams({
+      monitor_id: item.id, version: item.version, as_new: String(asNew),
+      reuse_credentials: String(asNew && reuse && item.url === config.url),
+    }) : "";
     try {
       const response = await fetch(preview ? "/api/monitors/preview" : "/api/monitors" + query, {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -144,7 +152,7 @@ export function MonitorEditor({ item, close }: { item?: Monitor; close: () => vo
       const data = await response.json();
       if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "请检查服务地址、字段路径和令牌变量名");
       if (preview) setSample(data);
-      else close();
+      else (saved || close)();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "服务读取失败");
     } finally {
@@ -152,51 +160,50 @@ export function MonitorEditor({ item, close }: { item?: Monitor; close: () => vo
     }
   };
   const ready = config.name.trim() && config.url.trim() && (usage || config.field.trim());
-  return <div className="import-backdrop" onMouseDown={() => { if (!busy) close(); }}>
-    <section className="monitor-editor" role="dialog" aria-modal="true" aria-label="监控服务配置" onMouseDown={(event) => event.stopPropagation()}>
-      <header><h2>{item ? "编辑监控服务" : "接入监控服务"}</h2><button disabled={busy} className="btn" aria-label="关闭" onClick={close}><X size={15} /></button></header>
-      {!item && <label>服务类型<select disabled={busy} value={usage ? "usage" : "metric"} onChange={(event) => {
-        const report = event.target.value === "usage";
-        setUsage(report);
-        setConfig({ name: report ? "调用量监控" : "", url: "", field: "", token_env: "", notes: "" });
-        setKey("");
-        setError("");
-        setSample(undefined);
-      }}><option value="metric">单项数值监控</option><option value="usage">调用量监控 · 任务与报表</option></select></label>}
-      {field("name", "服务名称", "线上精度")}
-      {usage ? <>
-        {field("url", "服务地址（以 /api/v1 结尾）", "http://127.0.0.1:8080/api/v1")}
-        <label>API Key（X-API-Key）<input type="password" autoComplete="new-password" disabled={busy}
-          placeholder={item?.has_key && item.url === config.url ? "已配置，留空保留原 Key" : "健康检查无需 Key"}
-          value={key} onChange={(event) => setKey(event.target.value)} /></label>
-        <small>保存后在服务卡片选择接口试读。更换地址时请重新填写 Key。</small>
-      </> : <>
-      {field("url", "JSON 接口地址", "http://127.0.0.1:8000/metrics")}
-      <small>使用 GET 读取 JSON。HTTP 支持本机和内网 IP，其他地址使用 HTTPS。</small>
-      {field("field", "数值字段路径", "metrics.accuracy")}
-      <small>例如返回 {JSON.stringify({ metrics: { accuracy: 0.92 } })}，填写 metrics.accuracy。</small>
-      {field("token_env", "Bearer 令牌环境变量（可选）", "VISPRAXIS_MONITOR_TOKEN")}
-      <small>只填写 API 服务进程中的变量名。Chat 仅接收指标名称、读数和采集时间。</small>
-      {item && <p>保存后将生成新版本，已绑定旧版本的任务需重新选择服务。</p>}
-      </>}
-      <label>业务备注（供 Agent 参考）
-        <textarea rows={3} maxLength={1000} disabled={busy} value={config.notes}
-          placeholder="说明业务范围、指标口径、时区或异常判断依据。请勿填写凭据。"
-          onChange={(event) => setConfig({ ...config, notes: event.target.value })} />
-      </label>
-      {error && <p role="alert">{error}</p>}
-      {sample && <div role="status"><ObservationText sample={sample} /></div>}
-      <footer>
-        {!usage && <button className="btn" disabled={busy || !ready} onClick={() => void submit(true)}>{busy ? "读取中…" : "试读指标"}</button>}
-        <button className="btn primary" disabled={busy || !ready} onClick={() => void submit(false)}>{usage ? "保存配置" : "验证并发布"}</button>
-      </footer>
-    </section>
-  </div>;
+  return <CapabilityDialog title={asNew ? "另存配置" : item ? "编辑能力" : "接入监控服务"} sourceName={asNew ? item?.name : undefined} busy={busy} close={close} actions={<>
+    {!usage && <button className="btn" disabled={busy || !ready} onClick={() => void submit(true)}>试读指标</button>}
+    <button className="btn primary" disabled={busy || !ready} onClick={() => void submit(false)}>
+      {busy ? "处理中…" : asNew ? "保存新配置" : usage ? "保存配置" : "验证并发布"}
+    </button>
+  </>}>
+    {!item && <label><span>服务类型</span><select disabled={busy} value={usage ? "usage" : "metric"} onChange={event => {
+      const report = event.target.value === "usage";
+      setUsage(report);
+      setConfig({ name: report ? "调用量监控" : "", url: "", field: "", token_env: "", notes: "" });
+      setKey("");
+      setError("");
+      setSample(undefined);
+    }}><option value="metric">单项数值监控</option><option value="usage">调用量监控 · 任务与报表</option></select></label>}
+    <div onChange={change}>
+      <CapabilityFields key={String(usage)} disabled={busy} fields={[
+        { ...nameField, value: config.name, wide: true },
+        { name: "url", label: usage ? "服务地址（以 /api/v1 结尾）" : "JSON 接口地址", value: config.url,
+          wide: true, required: true, placeholder: usage ? "http://127.0.0.1:8080/api/v1" : "http://127.0.0.1:8000/metrics",
+          hint: "HTTP 支持本机和内网 IP，其他地址使用 HTTPS。" },
+        ...(usage ? [{
+          name: "api_key", type: "password" as const, label: "API Key（X-API-Key）", wide: true,
+          placeholder: !asNew && item?.has_key && item.url === config.url ? "已配置，留空保留原 Key" : "健康检查无需 Key",
+          hint: "保存后在监控服务中选择接口试读。更换地址时请重新填写 Key。",
+        }] : [
+          { name: "field", label: "数值字段路径", value: config.field, placeholder: "metrics.accuracy", required: true },
+          { name: "token_env", label: "Bearer 令牌环境变量（可选）", value: config.token_env, placeholder: "VISPRAXIS_MONITOR_TOKEN" },
+        ]),
+        ...(asNew && item?.has_key && item.url === config.url && !key ? [{
+          name: "reuse_credentials", label: "沿用原服务的 API Key", type: "checkbox" as const, value: reuse, wide: true,
+        }] : []),
+        { ...notesField, value: config.notes, placeholder: "说明业务范围、指标口径、时区或异常判断依据。" },
+      ]} />
+    </div>
+    {item && !asNew && !usage && <small>保存后将生成新版本，已绑定旧版本的任务需重新选择服务。</small>}
+    {error && <p role="alert">{error}</p>}
+    {sample && <div role="status"><ObservationText sample={sample} /></div>}
+  </CapabilityDialog>;
 }
 
 export function MonitorCenter() {
   const { items, error, refresh } = useMonitors();
   const [editing, setEditing] = useState<Monitor | null>();
+  const [asNew, setAsNew] = useState(false);
   const [samples, setSamples] = useState<Record<string, Observation>>({});
   const [queriesById, setQueriesById] = useState<Record<string, { query: string; at: string }>>({});
   const [problem, setProblem] = useState("");
@@ -227,10 +234,18 @@ export function MonitorCenter() {
       <button className="btn primary" onClick={() => setEditing(null)}><Plus size={15} />接入监控服务</button>
     </section>
     {(error || problem) && <p role="alert">{error || problem}</p>}
-    {items.map((item) => <section key={item.id} className="monitor-card">
-      <header><b><Activity size={15} />{item.name}</b><span>{item.status === "published" ? "已发布" : "已停用"}</span></header>
-      <code>{item.url} · {item.kind === "usage" ? (item.has_key ? "已配置 Key" : "待填写 Key") : item.field}</code>
-      {item.notes && <p className="monitor-notes">{item.notes}</p>}
+    <div className="capability-grid monitor-grid">
+    {items.map(item => <CapabilityCard key={item.id}
+      item={{ ...item, type: "服务", runtime: "HTTP JSON", invocation: "GET", categories: ["监控服务"],
+        summary: item.kind === "usage" ? "查询服务健康、任务列表和小时、夜间、日报" : `读取 ${item.field} 的实时数值` }}
+      service={{ kind: "monitor", connection: item.url }} pending={!item.url} notes={item.notes}
+      edit={() => { setAsNew(false); setEditing(item); }}
+      duplicate={() => { setAsNew(true); setEditing(item); }}
+      actions={<>
+        <button disabled={!!busy || !item.url || item.status !== "published"} onClick={() => void action(item, true)}>{busy === item.id ? "处理中…" : item.kind === "usage" ? "试读接口" : "读取当前值"}</button>
+        <button disabled={!!busy} onClick={() => void action(item, false)}>{item.status === "published" ? "停用" : "启用"}</button>
+      </>}>
+      {item.kind === "usage" && <small>{item.has_key ? "已配置 Key" : "待填写 Key"}</small>}
       {item.routes && <details className="monitor-routes">
         <summary>接口说明及 Agent 调用方式</summary>
         {item.routes.map((route) => <div key={route.path}>
@@ -248,12 +263,8 @@ export function MonitorCenter() {
         }} />}
       {samples[item.id]?.version === item.version && <ObservationText sample={samples[item.id]} />}
       {item.kind === "usage" && samples[item.id]?.version === item.version && <pre>{JSON.stringify(samples[item.id].data, null, 2)}</pre>}
-      <footer>
-        <button className="btn" disabled={!!busy || item.status !== "published"} onClick={() => void action(item, true)}>{busy === item.id ? "处理中…" : item.kind === "usage" ? "试读接口" : "读取当前值"}</button>
-        <button className="btn" disabled={!!busy} onClick={() => setEditing(item)}>编辑配置</button>
-        <button className="btn" disabled={!!busy} onClick={() => void action(item, false)}>{item.status === "published" ? "停用" : "启用"}</button>
-      </footer>
-    </section>)}
-    {editing !== undefined && <MonitorEditor item={editing || undefined} close={() => { setEditing(undefined); refresh(); }} />}
+    </CapabilityCard>)}
+    </div>
+    {editing !== undefined && <MonitorEditor asNew={asNew && !!editing} item={editing || undefined} close={() => { setEditing(undefined); refresh(); }} />}
   </div>;
 }

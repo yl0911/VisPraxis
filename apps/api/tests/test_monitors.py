@@ -1,6 +1,7 @@
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -42,7 +43,12 @@ def test_monitor_read_and_chat_use_only_selected_metric(monitored_project, monke
             assert saved["value"] == 0.86
             assert client.get("/api/capabilities/search?group=dynamic").json()["total"] == 1
             calls = []
-            monkeypatch.setattr(store, "converse", lambda *args, **kwargs: (calls.append(args[2]) or "已读取", True))
+            def converse(*args, **kwargs):
+                calls.append(args[2])
+                store._save_session(Path(task["log_path"]).parent / "chat-native-codex.json",
+                                    task["workspace"], "monitor-test", None)
+                return "已读取", len(calls) > 1
+            monkeypatch.setattr(store, "converse", converse)
             request = {"message": "当前精度", "execution_id": task["id"], "project_id": project_id}
             response = client.post("/api/chat/codex", json={**request, "monitor_id": saved["id"]})
             assert json.loads(response.content)["payload"]["observation"]["value"] == 0.87
@@ -83,6 +89,7 @@ def test_usage_service_keeps_key_out_of_chat_and_health(monitored_project, monke
             response = client.post("/api/monitors", params={"monitor_id": saved["id"], "version": saved["version"]},
                                    json={**config, "api_key": key})
             assert response.status_code == 200 and not requests
+            monitor_version = response.json()["version"]
             assert key not in capability_service._data_path.read_text(encoding="utf-8")
             assert key not in client.get("/api/monitors").text
             description = main._published_capability_refs()[0]["monitor"]
@@ -107,6 +114,14 @@ def test_usage_service_keeps_key_out_of_chat_and_health(monitored_project, monke
                 ("/api/v1/reports/night_report", key), ("/api/v1/reports/daily_report", key),
                 ("/api/v1/reports/hourly_report?at=2026-12-24%2010%3A05", key),
             ]
+            copy_params = {"monitor_id": saved["id"], "version": monitor_version,
+                           "as_new": True, "reuse_credentials": True}
+            copied = client.post("/api/monitors", params=copy_params, json={**config, "name": "第二组监控"}).json()
+            assert copied["id"] != saved["id"]
+            assert client.post(f"/api/monitors/{copied['id']}/read?query=tasks").status_code == 200
+            assert requests[-1] == ("/api/v1/tasks", key)
+            assert client.delete(f"/api/capabilities/{copied['id']}").status_code == 204
+            assert client.post(read, params={"query": "tasks"}).status_code == 200
         finally:
             server.shutdown()
             worker.join()

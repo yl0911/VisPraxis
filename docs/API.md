@@ -17,6 +17,7 @@ VisPraxis API 基于 FastAPI，开发环境默认监听 `http://127.0.0.1:4101`�
 | `GET` / `POST` | `/api/projects` | 查询或登记本地项目 |
 | `PUT` | `/api/projects/{project_id}/context` | 更新项目上下文 |
 | `POST` | `/api/chat/{executor_id}` | 调用原生 CLI，流式返回本轮事件 |
+| `GET` | `/api/executions/{execution_id}/chat` | 查询当前分支、已关联会话、对话和运行状态 |
 | `POST` | `/api/workflow-drafts/analyze` | 从对话整理任务卡或方案变更草稿 |
 | `GET` | `/api/execution-families` | 按项目查询任务及版本组 |
 | `PUT` | `/api/executions/{execution_id}/draft` | 更新草稿配置 |
@@ -68,11 +69,33 @@ Content-Type: application/json
 }
 ```
 
-执行器取值为 `codex`、`claude` 或 `dsh`。前两者可传 `model` 和 `reasoning_effort`，DSH 使用本地设置。首次会话附带项目和方案参考，续接时复用相同任务、执行器和对话分支的会话。编辑重发可传新的 `chat_branch_id`（32 位小写十六进制）及 `retained_history`。传 `attach_context: true` 可主动附加任务和资源。
+执行器取值为 `codex`、`claude` 或 `dsh`。前两者可传 `model` 和 `reasoning_effort`，DSH 使用本地设置。每个任务分支按执行器分别保存原生会话 ID。首次使用某个执行器时附带项目、方案、资源和最近四轮已完成的对话。切回已有会话时只补充该执行器上次回复之后的对话，最多四轮。连续使用同一执行器时直接续接。方案版本发生变化时附加更新。响应的 `payload.handoff_count` 表示本轮从平台历史补充的轮数。
+
+编辑重发可传新的 `chat_branch_id`（32 位小写十六进制）。旧任务缺少后端历史时可用 `retained_history` 补充缓存中的对话。传 `attach_context: true` 可主动附加任务和资源。
 
 可选的 `capability_ids` 最多 30 项。指定已发布脚本或在消息中点名脚本会附上调用说明。指定 `monitor_id` 时，平台在本轮调用前读取数据。报表可加 `monitor_at`，格式为 `YYYY-MM-DD HH:mm`。
 
-响应为 `application/x-ndjson`，逐行解析 `kind`。执行中可能收到 `started`、`tool`、`delta`、`message` 和 `heartbeat`。终止事件为 `result` 或 `error`。成功时读取 `payload.analysis`、`payload.resumed` 和 `payload.observation`。流内错误需检查事件内容。断开连接会请求取消本轮。
+Codex Chat 通过 App Server 的 `thread/start`、`thread/resume` 和 `turn/start` 管理持久会话。会话 ID 在启动事件到达时保存。未提供 `chat_branch_id` 时使用后端记录的当前分支。编辑重发时可传 `retain_turns` 指定保留的历史轮数。服务端每个任务同时只接受一轮 Chat。删除任务会清理平台的本地记录，原生 CLI 历史由执行器管理。
+
+响应为 `application/x-ndjson`，逐行解析 `kind`。执行中可能收到 `started`、`session`、`tool`、`delta`、`message` 和 `heartbeat`。会话 ID 位于 `session` 事件的 `text` 字段。终止事件为 `result` 或 `error`。成功时读取 `payload.analysis`、`payload.resumed` 和 `payload.observation`。流内错误需检查事件内容。断开连接会请求取消本轮。
+
+流式 Chat 的整轮上限为 30 分钟。连续 10 分钟没有 CLI 事件时，平台按无响应处理。DSH 工具声明了 `timeoutMs` 时，平台在整轮上限内至少等到该工具的时限加 30 秒。HTTP 心跳只维持连接。任务目录的 `*-turn-*.jsonl` 记录进程启动、停止请求和退出原因，`timeout` 表示整轮超时，`idle_timeout` 表示无响应。
+
+### 头脑风暴
+
+在原生 Chat 请求中增加 `participants`，例如 `["codex", "claude", "dsh"]`。选择两到三个不同执行器，包含 URL 中的执行器。平台在同一任务、同一分支下保存一条用户消息及全部会议记录。省略该字段时沿用单人 Chat。
+
+可选的 `member_settings` 按成员传递模型和推理强度，例如 `{"codex":{"model":"gpt-6.2-sol","reasoning_effort":"high"},"claude":{"model":"sonnet","reasoning_effort":"medium"}}`。仅允许配置参与本轮的 Codex 和 Claude Code。DSH 使用本地配置。原有顶层参数仍适用于主选执行器。
+
+任务聊天记录的每轮包含 `started_at`、`finished_at` 和 `member_settings`。历史消息缺少时间戳时，服务端在有唯一匹配的执行日志时补充时间。工作台按当前分支倒序展示，每页三轮。选中历史消息只改变右侧的时间轴。
+
+独立提案、交叉评审和分工执行各自并行。成员返回后立即发布，阶段结束后统计有效结果。提案或评审失败的成员退出后续分工。关键事实和执行方向一致时选择共同结论，有实质分歧时投给具体提案。按有效票计算过半，三票需要两票，两个有效票需要一致。只有一票时按该结果继续，平票、无有效结果或多数要求暂停时返回待确认原因。
+
+分工和复核失败时依次交给其他有效成员。独立任务需返回完成标记和实际交付物。失败、空回复或文件不符合约定时，优先由已交付的成员补位，写入任务使用同一基准的新副本。各项全部交付后才合并和复核。候选耗尽后列出缺项并暂停，保留已完成的结果。用户停止本轮时不再安排补位。
+
+流式响应中的 `kind: "meeting"` 包含 `stage`、`executor`、`pending`、`at` 和 `text`。重新打开任务时可从 `GET /api/executions/{execution_id}/chat` 的 `turns[].meeting` 读取进展。最终结论随普通 Chat 历史传递。
+
+只读模式交付文字结果。写入模式需要干净的 Git 项目和明确的文件分工。平台按统一提交创建独立副本，核对文件范围和 Git 差异，再合并到任务目录下的 `meeting-*/integrated`。原项目保留原状，合并副本供核对。遇到路径冲突、基准变化或实际交付与分工不一致时暂停。
 
 ### 队列与验收
 
@@ -308,7 +331,7 @@ Content-Type: application/json
 | `GET` | `/api/capabilities/{capability_id}/cli` | 获取已发布能力的调用说明和待补全项 |
 | `GET` | `/api/capabilities/taxonomy` | 获取能力类型与推荐分类词表 |
 | `POST` | `/api/capabilities/analyze` | 扫描来源并使用可选 LLM 分析能力 |
-| `POST` | `/api/capabilities/import` | 将分析结果保存为未审核能力 |
+| `POST` | `/api/capabilities/import` | 普通能力进入预备清单，toolkit 服务复用原卡或创建待配置卡 |
 | `PATCH` | `/api/capabilities/status` | 原子批量更新能力状态 |
 | `GET` | `/api/tool-set` | 获取工具集中的能力引用与实时能力卡片 |
 | `POST` | `/api/tool-set` | 将已发布能力批量加入工具集 |
@@ -326,6 +349,8 @@ Content-Type: application/json
 工具集的“从能力中心添加”界面只列出未引用的已发布能力，支持按能力类型分类、按名称/ID/说明/标签检索，以及分类全选和跨分类批量添加。
 
 ### 分析来源
+
+本地来源为当前 toolkit 根目录、`scripts` 目录或对应的服务入口时，`preferred_type` 取 `auto` 或 `服务` 可识别 Redis 与 admin 监控。将分析返回的候选项提交到导入接口即可加载服务卡。指定 `脚本` 时走普通脚本分析。
 
 ```http
 POST /api/capabilities/analyze
@@ -354,6 +379,14 @@ Content-Type: application/json
 ```
 
 入口必须在工作目录内。服务端只解析源码，返回 `cli` 和 `parameters`，由调用方确认后保存。常见 `argparse` 参数可自动识别，子命令和其他语言需手动配置。远程仓库须先准备本地副本。模板中的占位符需按真实输入替换。
+
+### 复用配置
+
+普通能力使用 `POST /api/capabilities/{id}/configurations`，传入新名称和需要修改的字段，例如 `{"name":"批量处理","parameters":["--limit 50"]}`。调用命令保存在 `cli.command` 中，需要与参数同步调整。
+
+Redis 另存使用 `PUT /api/capabilities/{id}/redis-images?as_new=true`，监控另存使用 `POST /api/monitors?monitor_id={id}&version={version}&as_new=true`。两者均提交完整配置和新名称。连接地址相同时可增加 `reuse_credentials=true` 沿用凭据。
+
+新配置具有独立 ID，保留原卡的启停状态。用 `GET /api/capabilities/search?source_id={原始能力ID}` 查询同源配置。工具集按 ID 单独添加。
 
 ### 修改能力
 
@@ -388,6 +421,15 @@ Content-Type: application/json
 ```
 
 提交 `cli` 时传入完整对象。调用说明查询返回环境、入口、参数、依赖、输入输出和 `missing` 列表。说明中只记录凭据的配置方式。
+
+## Redis 图像读取
+
+先通过 `POST /api/capabilities/redis-images` 创建或取得现有能力卡。通过 `PUT /api/capabilities/{id}/redis-images` 保存配置，提交当前 `version`、`host`、`key_template` 和可选的 `notes`、账号及连接参数。以冒号结尾的前缀自动追加 `{question}`。服务端保管凭据。
+
+- `POST /api/capabilities/{id}/redis-images/read` 传入 `{"question":"example"}`，返回预览图像和跳过条数。
+- `POST /api/capabilities/{id}/redis-images/import` 使用相同的请求体，可选 `category` 和 `version`。返回标准目录、文件路径、新增和重复数量。根目录由数据中心决定。
+
+两种调用均可传入 `number`，默认 10，范围 1 至 30。Redis 只执行列表范围读取。
 
 ## 监控服务
 

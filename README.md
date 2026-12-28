@@ -1,25 +1,12 @@
 # VisPraxis
 
-> Local-first visual data and agent workspace for organizing datasets, reusable capabilities, CLI tasks, and decision records.
+> Local-first desktop workspace for visual AI projects. Coordinate Codex, Claude Code and DeepSeek Harness, manage versioned datasets, and turn verified workflows into reusable, monitored tasks.
 
-VisPraxis（视抉）是一个面向个人视觉业务项目的本地工作台。它将分散在目录、项目和运行环境中的图像数据、XML 标注、脚本、模型、服务与 CLI Agent 组织成可以快速浏览、比较、调用和追溯的项目上下文。
+**视抉 VisPraxis** 是面向视觉 AI 项目的本地桌面工作台。你可以从项目目录或已有解决方案开启 Chat，让 Codex CLI、Claude Code 或 DeepSeek Harness（DSH）结合代码、数据和监控结果分析问题、修改代码并验证结果。
 
-Codex CLI、Claude Code 和 DeepSeek Harness（DSH）负责分析、修改和测试。VisPraxis 将项目、标准数据、能力和方案关联到任务，管理授权和执行记录，让已验证的业务流程可以重复运行。
+当一个流程验证通过后，把目标、步骤、验收条件和转人工条件保存为任务卡。平台按授权执行，记录文件差异和运行结果，并将有效变更沉淀到解决方案。稳定的任务可在本地服务运行期间按指标触发。
 
-当前处于本地 App 核心验证阶段，不包含登录、云端协作和远程调度。React 界面与本地 FastAPI 服务已经接入 Tauri 2 桌面窗口，开发模式可直接运行原生 App。
-
-## GitHub 简介
-
-推荐仓库描述：
-
-> Local-first visual data and agent workspace for Codex, Claude Code and DSH, with reusable solutions, monitoring and execution history.
-
-推荐 Topics：
-
-```text
-visual-data  dataset-management  annotation  agent-workspace
-codex  claude-code  fastapi  react  local-first
-```
+当前提供 Windows 桌面开发版。首次启动见[本地开发](#本地开发)，接口见 [API 文档](docs/API.md)。
 
 ## 当前产品结构
 
@@ -27,6 +14,7 @@ codex  claude-code  fastapi  react  local-first
 VisPraxis 本机工作台
 ├── Agent 工作台
 │   ├── Codex CLI / Claude Code / DSH 会话与流式反馈
+│   ├── 多 CLI 头脑风暴、独立分工与协作时间轴
 │   ├── 本地任务草稿与持久化
 │   ├── 只读分析 / 允许修改权限
 │   ├── 多任务并行、停止与异常恢复
@@ -41,7 +29,8 @@ VisPraxis 本机工作台
 ├── 能力中心
 │   ├── GitHub / 本地目录 / Python 脚本分析
 │   ├── 脚本调用说明、Skill 与 MCP 配置
-│   └── 监控服务、报表查询和数值触发
+│   ├── 同源配置复用与独立发布
+│   └── Redis 图像读取、监控报表和数值触发
 └── 解决方案
     ├── 按项目源码划分主方案与子方案
     ├── 关联业务依据、标准数据和默认权限
@@ -62,11 +51,17 @@ VisPraxis 本机工作台
 ### 从对话到无人值守
 
 1. **选择项目**。导入本地目录后新建 Chat，或从解决方案打开已关联业务的任务。新业务可以先在 Chat 中分析，验证后从运行记录生成方案。
-2. **在 Chat 中工作**。选择 CLI 和授权，发送问题或修改要求。可以停止本轮、编辑重发或继续追问。切换 CLI 时各自保留会话。需要读取监控数据时，在发送前选择服务和接口。
+2. **在 Chat 中工作**。选择 CLI 和授权，发送问题或修改要求。可以停止本轮、编辑重发或继续追问。三个 CLI 分别保留会话，按钮显示各自的 ID 尾号。首次使用某个 CLI 时附加项目资料和最近四轮对话，切回时只补充它上次回复后新增的对话，最多四轮。需要读取监控数据时，在发送前选择服务和接口。
 3. **整理任务卡**。将可重复的操作写成目标、步骤、验收条件和转人工条件。保存草稿、立即运行或加入值班队列。入队后由本地 API 调度，需保持服务运行。
 4. **核对运行记录**。查看执行事件、文件变化、验收结果和历史版本。对已关联的方案可在 Chat 中整理变更，手动发布或按授权和验收规则自动发布候选版本。
 
 单项数值监控可作为入队后的触发条件。平台按间隔读取，首次满足条件时执行一次。任务列表和调用量报表可供 Chat 分析，当前需要另设单项数值监控才能触发任务。
+
+### 多 CLI 协作
+
+选一个 CLI 进入普通对话，选两个或三个进入头脑风暴。成员并行提案、交叉评审，按有效投票的多数意见分工。部分成员失败时，平台尝试让已交付的成员补位。意见无法统一或交付缺失时暂停，保留已有结果。
+
+写入模式要求 Git 工作区干净、文件分工明确。平台从同一提交创建独立副本，核对差异后将结果合并到任务目录的 `meeting-*/integrated`，供你检查。右侧「任务」可切换历史轮次，查看对应的协作进度。
 
 ### 执行器发现
 
@@ -74,7 +69,7 @@ VisPraxis 本机工作台
 
 | 执行器 | 状态 | 执行协议 |
 | --- | --- | --- |
-| Codex CLI | 可用 | `codex exec --json` |
+| Codex CLI | 可用 | Chat 使用 `codex app-server`，任务卡执行使用 `codex exec --json` |
 | Claude Code | 可用 | `claude --print --output-format stream-json` |
 | DSH | 可用 | `dsh --profile headless --json` |
 
@@ -88,7 +83,7 @@ Codex 和 Claude Code 可在 Chat 中选择模型及推理强度。DSH 使用本
 
 ### 本地任务记录
 
-任务元数据和方案保存在 SQLite。Chat 历史按项目和任务保存在当前窗口的本地存储，CLI 会话标识和事件写在任务目录。保存任务卡时会附上近期对话。实际运行的记录如下：
+任务元数据和方案保存在 SQLite。Chat 的消息、当前分支、CLI 会话标识和事件保存在任务目录，桌面端缓存用于显示近期记录。新建 Codex Chat 会创建持久会话，后续消息用相同 ID 续接。工作台可复制 ID 或打开对应的 Codex 会话。保存任务卡时会附上近期对话。实际运行的记录如下：
 
 ```text
 apps/api/data/
@@ -135,11 +130,19 @@ App 或服务异常退出后，仍处于启动、运行或停止状态的任务�
 
 能力中心按静态资产、工具和动态服务组织模型、算法、脚本、Skill、MCP 配置、客户端和监控服务。导入的能力先进入预备清单，审核发布后可供 Chat 选择。目录和 GitHub 分析可使用已配置的 AI 服务。
 
+能力资产按类型分组。用「另存配置」复用入口并调整参数，原配置和新配置分别拥有独立 ID。Redis 和监控服务在连接地址一致时可以勾选沿用已保存的凭据。
+
 ### 脚本调用说明
 
 在「接入与生成」中填写本地目录或单个 Python 文件路径。单文件直接静态解析，常见的 `argparse` 定义可生成命令模板和参数说明。已有脚本可在「能力资产 → 编辑配置」中填写本地工作目录、核对入口，点击「从入口补全」。GitHub 来源需先准备本地副本。
 
 保存前检查解释器、依赖、输入输出和参数占位符，补充执行影响、验收条件和业务备注。子命令及其他语言需手动填写。Chat 点名已发布的脚本或选为任务资源时，平台会附上调用说明。
+
+### Redis 图像读取与服务脚本迁移
+
+将 `vispraxis-toolkit` 与 `VisPraxis` 放在同一父目录，或在启动后端前将 `VISPRAXIS_TOOLKIT_ROOT` 指向 toolkit 仓库根目录。后端直接调用 `scripts/datasets/redis_images.py` 和 `scripts/automation/admin_monitor.py`，更新脚本后重启后端。迁移时一并保留数据中心的存储目录及能力配置，Windows 账户变化后重新填写凭据。在「能力中心 → 接入与生成 → 本地目录」选择 toolkit 根目录，使用「自动识别」或「服务」，点击「加载服务卡」。已有卡保留 ID 和配置，缺失时创建待配置卡。选择「脚本」可单独扫描普通脚本。
+
+在能力资产里填写以冒号结尾的 Key 前缀，例如 `xx:example_images:`。平台拼接 question，按队列顺序读取最新 10 张。试读仅预览，保存会重新读取并按图像内容去重，写入数据中心当前标准根目录下的 `大类/question/版本`，默认大类为 `redis`，版本为 `latest`。
 
 ### 监控服务
 
@@ -158,15 +161,16 @@ App 或服务异常退出后，仍处于启动、运行或停止状态的任务�
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
 | 本机工作台 | 可用 | Chat/CLI 风格首页、任务列表、执行器选择和上下文入口 |
+| 多 CLI 协作 | 可用 | 并行提案、评审、分工、补位和隔离合并 |
 | CLI 探测 | 可用 | Codex CLI、Claude Code、DSH |
 | 任务持久化 | 可用 | SQLite 保存草稿、状态、工作目录、权限、时间和失败重试版本 |
 | CLI 运行 | 可用 | 显式启动、并行运行、停止、重启中断恢复 |
 | 过程与结果 | 可用 | JSONL 事件、文件哈希和差异补丁，并支持逐文件通过、拒绝或恢复待审 |
 | 数据中心 | 可用 | 本地目录索引、层级分析、同步、浏览和标注 |
-| 能力中心 | 可用 | GitHub/目录分析、审核、分类、编辑和发布 |
+| 能力中心 | 可用 | GitHub/目录分析、审核、分类、另存配置和发布 |
 | 解决方案 | 可用 | 项目划分、子方案补全、任务生成和版本迭代 |
 | 监控与队列 | 可用 | 报表查询、数值触发、验收和转人工 |
-| 远程数据源 | 部分实现 | OSS、MinIO、Redis、MongoDB 当前主要保存配置 |
+| 远程数据源 | 部分实现 | 数据中心支持远程源配置。能力中心可从 Redis List 读取并导入图像 |
 | 桌面外壳 | 开发可用 | Tauri 2 原生窗口已完成编译和运行验证；生产版仍需固化 Python API sidecar |
 | 问题与决策记录 | 可用 | 自动整理问题、证据、动作、验证和结论，并支持采用、拒绝与基准版本 |
 | 登录与云同步 | 不在当前范围 | 本地个人使用阶段不开发 |
@@ -198,7 +202,7 @@ React 19 + TypeScript + Vite
 | AI 分析 | OpenAI-compatible Chat Completions；支持 OpenRouter、DeepSeek 配置 |
 | 桌面方向 | Tauri 2.13；开发模式复用本机 Vite 与 FastAPI |
 
-React 当前是桌面 App 的界面实现，不代表产品继续走传统 Web 平台路线。开发阶段仍通过本地浏览器检查 UI；桌面外壳接入后，用户只需启动 VisPraxis App。
+桌面开发版通过 Tauri 加载 React 界面，本机 FastAPI 负责数据、任务和 CLI 调度。
 
 ## 项目结构
 
@@ -232,7 +236,12 @@ VisPraxis/
 
 ### 安装与启动
 
+在同一父目录获取两个仓库。toolkit 提供 Redis 和监控脚本，完整后端测试也需要它。
+
 ```powershell
+git clone https://github.com/yl0911/VisPraxis.git
+git clone https://github.com/yl0911/vispraxis-toolkit.git
+cd VisPraxis
 npm install
 python -m pip install -r apps/api/requirements.txt
 npm run desktop:dev
@@ -272,6 +281,7 @@ Pop-Location
 
 | 环境变量 | 作用 | 默认值 |
 | --- | --- | --- |
+| `VISPRAXIS_TOOLKIT_ROOT` | 服务脚本仓库路径 | 与 VisPraxis 同级的 `vispraxis-toolkit` |
 | `VISPRAXIS_DATA_FILE` | 数据中心 JSON 文件 | `apps/api/data/catalog.json` |
 | `VISPRAXIS_MONGODB_URI` | 设置后使用 MongoDB 仓储 | 未设置 |
 | `VISPRAXIS_MONGODB_DATABASE` | MongoDB 数据库名 | `vispraxis` |

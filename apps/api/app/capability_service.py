@@ -17,7 +17,7 @@ from collections import Counter
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from . import script_cli
+from . import script_cli, toolkit
 
 
 class AiSettingsUpdate(BaseModel):
@@ -124,7 +124,7 @@ def capability_group(record: dict) -> str:
 
 
 def search_capabilities(q: str, statuses: list[str], kind: str, purpose: str, offset: int, limit: int,
-                        exclude_tool_set: bool = False, group: str = "") -> dict[str, Any]:
+                        exclude_tool_set: bool = False, group: str = "", source_id: str = "") -> dict[str, Any]:
     search = _search_text(q)
     terms = list(dict.fromkeys(search.split()))
     fields = (
@@ -138,7 +138,12 @@ def search_capabilities(q: str, statuses: list[str], kind: str, purpose: str, of
     )
     excluded = set(_read_store().get("tool_set", [])) if exclude_tool_set else set()
     hits = []
-    for record in list_capabilities():
+    records = list_capabilities()
+    counts = Counter(item.get("source_id", item["id"]) for item in records if item.get("status") in ("published", "disabled"))
+    for record in records:
+        origin = record.get("source_id", record["id"])
+        if source_id and source_id != origin:
+            continue
         if group and capability_group(record) != group:
             continue
         if record.get("id") in excluded or (statuses and record.get("status") not in statuses):
@@ -154,7 +159,7 @@ def search_capabilities(q: str, statuses: list[str], kind: str, purpose: str, of
         score = sum(max(weight for _, weight in group) for group in matched)
         if search and search == _search_text(record.get("name")):
             score += 30
-        hits.append((score, {**record, "purposes": purposes, "matched_fields": [
+        hits.append((score, {**record, "configuration_count": counts[origin], "purposes": purposes, "matched_fields": [
             label for label, _, _ in fields if any(term in texts[label] for term in terms)
         ]}))
 
@@ -811,6 +816,25 @@ def analyze_capability_source(payload: CapabilityAnalyzeRequest) -> dict[str, An
     if payload.source_type in ("skill", "mcp"):
         return _local_tool_manifest(payload.location, payload.source_type)
     if payload.source_type == "local":
+        services = toolkit.service_entries(payload.location)
+        if services and payload.preferred_type in ("auto", "服务"):
+            descriptions = {
+                "redis_images": ("Redis 图像读取", "LRANGE", "按 question 获取最新图像并按需保存至标准目录"),
+                "admin_monitor": ("admin 通过率监控服务", "GET", "查看服务健康、任务列表和调用量报表"),
+            }
+            candidates = []
+            for kind, entry in services.items():
+                name, invocation, summary = descriptions[kind]
+                candidates.append({"name": name, "type": "服务", "summary": summary, "invocation": invocation,
+                                   "entrypoints": [entry], "confidence": 1, "service_adapter": kind})
+            return {
+                "analysis_mode": "服务入口识别", "ai": get_ai_settings(),
+                "inventory": {"name": toolkit.ROOT.name, "file_count": len(candidates),
+                              "entry_candidates": list(services.values()), "extensions": {".py": len(candidates)}},
+                "analysis": {"project_name": toolkit.ROOT.name, "project_kind": "服务集合",
+                             "project_summary": "复用已配置的服务，缺失时创建待配置卡片。",
+                             "capabilities": candidates},
+            }
         path = Path(payload.location).expanduser()
         if path.suffix.lower() == ".py" and path.is_file():
             inventory = {"name": path.stem, "root": str(path.resolve().parent), "file_count": 1,
@@ -852,15 +876,15 @@ def import_capabilities(payload: CapabilityImportRequest) -> dict[str, Any]:
     reused = []
     source_location = _github_repository(payload.location)[2] if payload.source_type == "github" else payload.location
     for capability in payload.capabilities:
-        capability = {key: value for key, value in capability.items() if key not in ("monitor", "id", "status")}
+        capability = {key: value for key, value in capability.items() if key not in ("monitor", "redis_images", "id", "status", "source_id", "service_adapter")}
         if capability.get("cli"):
             capability["cli"] = script_cli.CliGuide.model_validate(capability["cli"]).model_dump()
-        existing = next((item for item in records if item.get("source_location") == source_location and item.get("name") == capability.get("name")), None)
-        if existing and existing.get("monitor"):
+        existing = next((item for item in records if not item.get("source_id") and item.get("source_location") == source_location and item.get("name") == capability.get("name")), None)
+        if existing and (existing.get("monitor") or existing.get("redis_images")):
             continue
         if existing:
             if existing.get("status") != "published":
-                if existing.get("cli"):
+                if existing.get("cli") and existing.get("status") != "deleted":
                     capability.pop("cli", None)
                 existing.update(capability)
                 existing["project_summary"] = payload.project_summary
@@ -896,6 +920,12 @@ def list_capabilities() -> list[dict[str, Any]]:
     return records
 
 
+def is_available(item: dict) -> bool:
+    return item.get("status") == "published" and (
+        not item.get("redis_images") or bool(item["redis_images"]["key_template"])
+    ) and (not item.get("monitor") or bool(item.get("source_location")))
+
+
 def list_tool_set() -> list[dict[str, Any]]:
     data = _read_store()
     capability_ids = list(dict.fromkeys(data.get("tool_set", [])))
@@ -916,7 +946,7 @@ def add_tool_set_capabilities(capability_ids: list[str]) -> dict[str, Any]:
     published = {
         item.get("id"): item
         for item in data.get("capabilities", [])
-        if item.get("status") == "published"
+        if is_available(item)
     }
     requested = list(dict.fromkeys(capability_ids))
     invalid = [capability_id for capability_id in requested if capability_id not in published]
@@ -939,6 +969,34 @@ def remove_tool_set_capabilities(capability_ids: list[str]) -> dict[str, Any]:
     return {"items": list_tool_set(), "removed_count": len(current) - len(remaining)}
 
 
+def new_configuration(records: list[dict], original: dict, name: str | None) -> dict:
+    name = (name or "").strip()
+    if not name or len(name) > 80:
+        raise ValueError("请填写新配置名称，最多 80 个字符")
+    if any(item.get("status") != "deleted" and item["name"].casefold() == name.casefold() for item in records):
+        raise ValueError("已有同名能力，请使用不同的配置名称")
+    record = {
+        **original, "id": f"cap-{uuid4().hex[:12]}", "name": name,
+        "source_id": original.get("source_id", original["id"]),
+    }
+    records.insert(0, record)
+    return record
+
+
+def save_configuration(capability_id: str, changes: dict[str, Any]) -> dict:
+    with _lock:
+        data = _read_store()
+        records = data.get("capabilities", [])
+        original = next((item for item in records if item["id"] == capability_id and item["status"] in ("published", "disabled")), None)
+        if not original or original.get("monitor") or original.get("redis_images"):
+            raise ValueError("请从有效的能力卡另存配置")
+        record = new_configuration(records, original, changes.pop("name", None))
+        changes.pop("status", None)
+        record.update(changes)
+        _write_store(data)
+        return record
+
+
 def update_capability(capability_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
     with _lock:
         data = _read_store()
@@ -948,6 +1006,9 @@ def update_capability(capability_id: str, changes: dict[str, Any]) -> dict[str, 
         record.update(changes)
         if record.get("status") == "deleted":
             data.get("monitor_keys", {}).pop(capability_id, None)
+            data.get("redis_credentials", {}).pop(capability_id, None)
+            if record.get("redis_images"):
+                record["redis_images"].update(has_credentials=False, version=uuid4().hex)
             data["tool_set"] = [item for item in data.get("tool_set", []) if item != capability_id]
         _write_store(data)
         return record
@@ -967,19 +1028,13 @@ def update_capability_status_batch(capability_ids: list[str], next_status: str) 
             removed_ids = set(requested)
             for capability_id in removed_ids:
                 data.get("monitor_keys", {}).pop(capability_id, None)
+                data.get("redis_credentials", {}).pop(capability_id, None)
+                if records[capability_id].get("redis_images"):
+                    records[capability_id]["redis_images"].update(has_credentials=False, version=uuid4().hex)
             data["tool_set"] = [item for item in data.get("tool_set", []) if item not in removed_ids]
         _write_store(data)
         return {"updated_count": len(requested), "items": [records[capability_id] for capability_id in requested]}
 
 
 def delete_capability(capability_id: str) -> bool:
-    data = _read_store()
-    records = data.get("capabilities", [])
-    record = next((item for item in records if item.get("id") == capability_id), None)
-    if not record:
-        return False
-    record["status"] = "deleted"
-    data.get("monitor_keys", {}).pop(capability_id, None)
-    data["tool_set"] = [item for item in data.get("tool_set", []) if item != capability_id]
-    _write_store(data)
-    return True
+    return update_capability(capability_id, {"status": "deleted"}) is not None

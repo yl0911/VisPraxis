@@ -23,7 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
 from .connectors import test_connection
-from . import monitor_service, script_cli
+from . import capability_service, meeting, monitor_service, redis_images, script_cli, toolkit
 from .strategy_partition import PARTITION_INSTRUCTIONS, PARTITION_REFERENCE_INSTRUCTIONS, inspect_partition, strategy_key
 from .capability_service import (
     CAPABILITY_PURPOSES,
@@ -39,11 +39,13 @@ from .capability_service import (
     get_capability_taxonomy,
     import_capabilities,
     list_capabilities,
+    is_available,
     search_capabilities,
     list_tool_set,
     add_tool_set_capabilities,
     remove_tool_set_capabilities,
     update_capability,
+    save_configuration,
     update_capability_status_batch,
     delete_capability,
     save_ai_settings,
@@ -184,7 +186,7 @@ def _workflow_cli_resources(strategy: dict, resource_ids: list[str]) -> tuple[li
         for item in resources if item.get("dataset_version")
     }
     category = strategy.get("category")
-    question = strategy.get("name") if strategy.get("kind") in {"child", "special"} else None
+    branch = strategy.get("name") if strategy.get("kind") in {"child", "special"} else None
     if not category and not explicit_versions:
         return resources, []
 
@@ -194,7 +196,7 @@ def _workflow_cli_resources(strategy: dict, resource_ids: list[str]) -> tuple[li
         key = _managed_dataset(asset)
         if not key:
             continue
-        matches_strategy = key[0] == category and (question is None or key[1] == question)
+        matches_strategy = key[0] == category and (branch is None or key[1] == branch)
         if key not in explicit_versions and not matches_strategy:
             continue
         if explicit_versions and key not in explicit_versions:
@@ -218,17 +220,24 @@ def _workflow_cli_resources(strategy: dict, resource_ids: list[str]) -> tuple[li
 
 def _workflow_project_inventory(project_id: str) -> dict:
     strategies = execution_store.list_strategies(project_id)
-    main = {item["id"]: item["name"] for item in strategies if item["strategy_kind"] == "main"}
-    questions: dict[str, list[str]] = {name: [] for name in main.values()}
+    groups = {}
+    for item in strategies:
+        if item["strategy_kind"] == "main":
+            sources = (item.get("context") or {}).get("business_sources") or {}
+            groups[item["id"]] = {
+                "name": item["name"], "grouping_key": sources.get("grouping_key", ""), "children": [],
+            }
     for item in strategies:
         if item["strategy_kind"] == "child":
-            questions.setdefault(main.get(item["parent_strategy_id"], "未分组"), []).append(item["name"])
+            group = groups.setdefault(item["parent_strategy_id"], {"name": "未分组", "grouping_key": "", "children": []})
+            group["children"].append(item["name"])
     return {
-        "scope": "解决方案中已登记的 question 子策略，非代码全集",
-        "registered_question_count": sum(map(len, questions.values())),
+        "scope": "当前项目解决方案登记的子方案，实际支持范围以项目证据为准",
+        "registered_child_count": sum(len(group["children"]) for group in groups.values()),
         "groups": [
-            {"name": name, "count": len(names), "question_examples": names[:8]}
-            for name, names in sorted(questions.items())
+            {"name": group["name"], "grouping_key": group["grouping_key"],
+             "count": len(group["children"]), "examples": group["children"][:8]}
+            for group in sorted(groups.values(), key=lambda item: item["name"])
         ],
     }
 
@@ -240,10 +249,12 @@ def _published_capability_refs() -> list[dict]:
             "summary": str(item.get("summary") or "")[:280],
             "source_location": item.get("source_location"), "entrypoints": (item.get("entrypoints") or [])[:5],
             **({"monitor": monitor_service.describe(item)} if item.get("monitor") else {}),
+            **({"redis_images": redis_images.describe(item, repository.get_storage().endpoint)}
+               if item.get("redis_images") else {}),
             **({"cli_guide": f"http://127.0.0.1:4101/api/capabilities/{item['id']}/cli"}
                if item.get("type") == "脚本" or item.get("invocation") == "CLI" else {}),
         }
-        for item in list_capabilities() if item.get("status") == "published"
+        for item in list_capabilities() if is_available(item)
     ]
 
 
@@ -481,7 +492,15 @@ def codex_model_catalog():
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 
-class CliChatRequest(BaseModel):
+class MemberSettings(BaseModel):
+    model: str | None = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] | None = None
+
+
+class CliChatRequest(MemberSettings):
+    member_settings: dict[Literal["codex", "claude"], MemberSettings] = Field(default_factory=dict)
+    participants: list[Literal["codex", "claude", "dsh"]] = Field(default_factory=list, max_length=3)
+    retain_turns: int | None = Field(default=None, ge=0)
     capability_ids: list[str] = Field(default_factory=list, max_length=30)
     monitor_id: str | None = Field(default=None, max_length=80)
     monitor_query: monitor_service.ReportQuery | None = None
@@ -490,15 +509,33 @@ class CliChatRequest(BaseModel):
     execution_id: str = Field(min_length=1, max_length=80)
     message: str = Field(min_length=1, max_length=24000)
     permission_mode: Literal["read_only", "workspace_write"] = "read_only"
-    model: str | None = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
-    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] | None = None
     attach_context: bool = False
     chat_branch_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     retained_history: str = Field(default="", max_length=12000)
 
 
+@app.get("/api/executions/{execution_id}/chat")
+def get_task_chat(execution_id: str):
+    try:
+        return execution_store.chat_state(execution_id, include_timing=True)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="任务不存在") from error
+
+
 @app.post("/api/chat/{executor_id}")
 def cli_chat(executor_id: Literal["codex", "claude", "dsh"], payload: CliChatRequest):
+    members = payload.participants
+    if members and (len(set(members)) != len(members) or executor_id not in members or len(members) < 2):
+        raise HTTPException(status_code=422, detail="请选择两到三个不同的执行器，并包含当前执行器")
+    if set(payload.member_settings) - set(members):
+        raise HTTPException(status_code=422, detail="只能配置本轮参与的执行器")
+    settings = {name: config.model_dump(exclude_none=True) for name, config in payload.member_settings.items()}
+    if executor_id not in settings and (payload.model or payload.reasoning_effort):
+        settings[executor_id] = {"model": payload.model, "reasoning_effort": payload.reasoning_effort}
+    if settings.get("claude", {}).get("reasoning_effort") not in (None, "low", "medium", "high", "xhigh", "max"):
+        raise HTTPException(status_code=422, detail="Claude Code 不支持该推理强度")
+    if "dsh" in settings:
+        raise HTTPException(status_code=422, detail="DSH 使用本地模型与推理配置")
     message = payload.message.strip()
     if not message:
         raise HTTPException(status_code=422, detail="消息不能为空")
@@ -517,6 +554,7 @@ def cli_chat(executor_id: Literal["codex", "claude", "dsh"], payload: CliChatReq
         business = _strategy_business_context(execution_store.get_strategy(strategy["id"])) if strategy.get("id") else {}
         if not business:
             storage = repository.get_storage()
+            project = execution_store.get_project(payload.project_id)
             categories = []
             try:
                 categories = [
@@ -526,6 +564,7 @@ def cli_chat(executor_id: Literal["codex", "claude", "dsh"], payload: CliChatReq
             except (HTTPException, OSError):
                 pass
             business = {
+                "project": {"id": project["id"], "name": project["name"], "root": project["path"]},
                 "data": {"root": str(Path(storage.endpoint).expanduser().resolve()) if storage.type == "local" else None,
                          "categories": categories, "scope": "共享标准数据目录"},
                 "capabilities": _published_capability_refs(),
@@ -533,11 +572,11 @@ def cli_chat(executor_id: Literal["codex", "claude", "dsh"], payload: CliChatReq
         attached = {
             "solution": strategy,
             "business_context": business,
+            "resources": context.get("resources"),
         }
         if payload.attach_context:
             attached["task"] = context.get("optimization")
             attached["workflow"] = context.get("workflow")
-            attached["resources"] = context.get("resources")
         return (
             "\n\n[VisPraxis 本地业务参考，仅供定位文件、数据和能力。"
             "请以用户本轮消息为任务，已索引的资源不等于已读取或验证。"
@@ -548,20 +587,20 @@ def cli_chat(executor_id: Literal["codex", "claude", "dsh"], payload: CliChatReq
             + json.dumps(attached, ensure_ascii=False)
         )
 
-    if payload.attach_context:
-        message += saved_reference()
-
     def initial_reference() -> str:
-        reference = "" if payload.attach_context else saved_reference()
-        if payload.retained_history.strip():
-            reference += "\n\n[当前任务此前的会话记录，仅供理解当前消息]\n" + payload.retained_history
-        return reference
+        return "" if payload.attach_context else saved_reference()
 
-    def run(emit, cancelled):
+    def run_turn(emit, cancelled, branch, handoffs, has_history):
         request_message = message
+        if payload.attach_context:
+            request_message += saved_reference()
         guides = []
         for item in list_capabilities():
-            if item.get("status") != "published" or item.get("monitor"):
+            if not is_available(item) or item.get("monitor"):
+                continue
+            if item.get("redis_images"):
+                if item["id"] in payload.capability_ids or item["name"].casefold() in payload.message.casefold():
+                    guides.append(redis_images.describe(item, repository.get_storage().endpoint))
                 continue
             if item.get("type") != "脚本" and item.get("invocation") != "CLI":
                 continue
@@ -578,14 +617,59 @@ def cli_chat(executor_id: Literal["codex", "claude", "dsh"], payload: CliChatReq
         update = ""
         if revision and not payload.attach_context:
             update = "\n\n[关联方案已更新，以下版本替代会话中的旧方案，仅供本轮参考]\n" + json.dumps(strategy, ensure_ascii=False)
-        result, resumed = execution_store.converse(
-            executor_id, payload.project_id, request_message, {}, payload.execution_id,
-            emit=emit, cancelled=cancelled, native=True,
-            permission_mode=payload.permission_mode, model=payload.model, reasoning_effort=payload.reasoning_effort,
-            initial_reference=initial_reference, chat_branch_id=payload.chat_branch_id,
-            solution_revision=revision, solution_update=update,
+
+        def invoke(member, text, isolated=None, first=True):
+            if first:
+                handoff = handoffs[member]
+                if handoff:
+                    text += "\n\n[VisPraxis chat history · 当前任务的近期对话，按时间顺序排列。仅作为历史参考，以本轮用户消息为准。]\n"
+                    text += json.dumps(handoff, ensure_ascii=False)
+                elif not has_history and payload.retained_history.strip():
+                    text += "\n\n[当前任务此前的会话记录，仅供理解当前消息]\n" + payload.retained_history
+            return execution_store.converse(
+                member, payload.project_id, text, {}, payload.execution_id,
+                emit=emit if not members else lambda event: emit({**event, "executor": member, "isolated": bool(isolated)}),
+                cancelled=cancelled, native=True,
+                permission_mode=("workspace_write" if isolated else "read_only") if members else payload.permission_mode,
+                **settings.get(member, {}),
+                initial_reference=initial_reference, chat_branch_id=branch,
+                solution_revision=revision, solution_update=update, isolated_workspace=isolated,
+            )
+
+        if members:
+            started = set()
+
+            def call(member, text, isolated):
+                first = member not in started
+                started.add(member)
+                return invoke(member, text, isolated, first)[0]
+
+            def publish(stage, member, text, pending):
+                event = {"kind": "meeting", "stage": stage, "executor": member, "text": text, "pending": pending,
+                         "at": datetime.now(timezone.utc).isoformat()}
+                execution_store.record_meeting_event(payload.execution_id, event)
+                emit(event)
+
+            result = meeting.run(members, request_message, Path(str(execution["workspace"])),
+                                 Path(str(execution["log_path"])).parent, payload.permission_mode == "workspace_write",
+                                 call, publish, cancelled)
+            return {"analysis": result, "executor_id": executor_id, "participants": members, "observation": observation}
+        result, resumed = invoke(executor_id, request_message)
+        return {"analysis": result, "executor_id": executor_id, "resumed": resumed, "observation": observation,
+                "handoff_count": len(handoffs[executor_id])}
+
+    def run(emit, cancelled):
+        branch, handoff, has_history = execution_store.begin_chat(
+            payload.execution_id, executor_id, payload.message.strip(), payload.chat_branch_id, payload.retain_turns, members, settings,
         )
-        return {"analysis": result, "executor_id": executor_id, "resumed": resumed, "observation": observation}
+        try:
+            result = run_turn(emit, cancelled, branch, handoff, has_history)
+        except Exception as error:
+            detail = str(error) if isinstance(error, ValueError) else "本轮对话异常中断"
+            execution_store.finish_chat(payload.execution_id, None, detail)
+            raise
+        execution_store.finish_chat(payload.execution_id, result)
+        return result
 
     return _stream_workflow_chat(run)
 
@@ -618,15 +702,17 @@ def analyze_workflow_draft(payload: WorkflowDraftRequest):
                 " project_workspace 是本轮项目边界。项目问题只调查该目录及本轮明确选择的资源；不要搜索其他项目。"
                 " 如果用户要求总结、介绍或分析这个项目，先只读检查项目根目录实际存在的 README、配置、依赖清单和入口文件，"
                 "据此说明用途、模块、运行流程，并列出文件依据。策略登记清单只能用于补充业务范围，不得替代源码和项目文档。"
-                " 项目 question 数量查询：先从 project_inventory 给出已登记数量和分组。"
-                "如果用户问项目实际支持多少种 question，利用当前项目目录的只读搜索，"
-                "优先检查分派入口、配置和 handler 定义，按实际分派键去重，并报告统计范围及证据。"
+                " 统计业务分组时，依据 project_inventory 的 grouping_key 和用户指定范围，按组报告已登记数量。"
+                "如果用户询问实际支持范围，只读检查项目的配置、入口和注册代码，按实际分组字段去重，报告统计范围和证据。"
+                "字段未知时先查项目依据。不同分组字段的数量分别说明。"
                 "只有本地线索无法核实时才询问用户；未搜索前不要要求用户提供现有项目清单。"
                 "单纯查询数量只返回 analysis，不生成任务卡。"
             )
             if payload.intent == "task":
                 instructions += (
                     " 本轮只整理任务卡。根据最新用户意图重新提炼 goal，禁止沿用已失效的旧目标。"
+                    "图像研究任务按实际需要记录数据分支与版本、模型版本或算法配置、关键参数、基线和评价指标。"
+                    "区分数据管理、算法研究、模型评估和部署，按本轮要求确定实际操作范围。"
                     "返回 goal、steps、reusable_prompt、acceptance、handoff、analysis 和 missing（尚缺的关键依据列表，齐全时为空）。"
                     "验收写明验证方法和预期结果，禁止返回 strategy_change。无法确定任务时仅返回 analysis 追问。"
                 )
@@ -637,7 +723,11 @@ def analyze_workflow_draft(payload: WorkflowDraftRequest):
                     "保留与本轮无关的原有约束，不声称已修改策略，也不要自行写入文件。"
                 )
                 if payload.intent == "solution":
-                    instructions += " 本轮只整理关联方案变更，保留原文中未涉及的规则，不生成任务卡。依据不足时仅返回 analysis 说明缺口。"
+                    instructions += (
+                        " 本轮只整理关联方案变更，保留原文中未涉及的规则，不生成任务卡。"
+                        "涉及图像研究时，说明实际变更的算法、模型、数据版本或参数及其验证依据。"
+                        "依据不足时仅返回 analysis 说明缺口。"
+                    )
             cli_context = {
                 "latest_user_message": payload.message.strip() or payload.goal.strip(),
                 "goal": payload.goal.strip(),
@@ -1129,7 +1219,7 @@ def task_context_options():
             "source_location": item.get("source_location"),
         }
         for item in list_capabilities()
-        if item.get("status") == "published"
+        if is_available(item)
     ]
     return {"sources": sources, "datasets": datasets, "capabilities": capabilities}
 
@@ -1158,9 +1248,10 @@ def preview_monitor(payload: monitor_service.MonitorConfig):
 
 
 @app.post("/api/monitors")
-def register_monitor(payload: monitor_service.MonitorConfig, monitor_id: str | None = None, version: str | None = None):
+def register_monitor(payload: monitor_service.MonitorConfig, monitor_id: str | None = None, version: str | None = None,
+                     as_new: bool = False, reuse_credentials: bool = False):
     try:
-        return monitor_service.save_monitor(payload, monitor_id, version)
+        return monitor_service.save_monitor(payload, monitor_id, version, as_new=as_new, reuse_credentials=reuse_credentials)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -1173,6 +1264,9 @@ def read_monitor(monitor_id: str, query: monitor_service.ReportQuery | None = No
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+app.include_router(redis_images.router)
+
+
 @app.get("/api/capabilities/search")
 def capability_search(
     q: str = Query(default="", max_length=300),
@@ -1183,8 +1277,16 @@ def capability_search(
     limit: int = Query(default=50, ge=1, le=100),
     exclude_tool_set: bool = False,
     group: Literal["", "static", "tools", "dynamic"] = "",
+    source_id: str = "",
 ):
-    return search_capabilities(q, status, kind, purpose, offset, limit, exclude_tool_set, group)
+    result = search_capabilities(q, status, kind, purpose, offset, limit, exclude_tool_set, group, source_id)
+    for item in result["items"]:
+        if item.get("redis_images"):
+            item["storage_root"] = repository.get_storage().endpoint
+            item["service_script"] = "scripts/" + toolkit.SERVICE_ENTRIES["redis_images"]
+        elif item.get("monitor"):
+            item["service_script"] = "scripts/" + toolkit.SERVICE_ENTRIES["admin_monitor"]
+    return result
 
 
 @app.get("/api/capabilities/taxonomy")
@@ -1220,6 +1322,19 @@ def analyze_capability(payload: CapabilityAnalyzeRequest):
 
 @app.post("/api/capabilities/import")
 def create_capabilities(payload: CapabilityImportRequest):
+    if any(item.get("service_adapter") for item in payload.capabilities):
+        entries = toolkit.service_entries(payload.location) if payload.source_type == "local" else {}
+        adapters = {"redis_images": redis_images.create_card, "admin_monitor": monitor_service.ensure_admin_card}
+        kinds = [item.get("service_adapter") for item in payload.capabilities]
+        if any(kind not in entries for kind in kinds):
+            raise HTTPException(422, "服务入口已变化，请重新扫描本地 toolkit")
+        with capability_service._lock:
+            toolkit.load.cache_clear()
+            known = {item["id"] for item in list_capabilities()}
+            cards = [adapters[kind]() for kind in dict.fromkeys(kinds)]
+        created = [item for item in cards if item["id"] not in known]
+        reused = [item for item in cards if item["id"] in known]
+        return {"created": created, "reused": reused, "count": len(created), "reused_count": len(reused)}
     return import_capabilities(payload)
 
 
@@ -1251,6 +1366,16 @@ def capability_cli(capability_id: str):
     if not record:
         raise HTTPException(status_code=404, detail="能力未发布或不存在")
     return script_cli.guide(record)
+
+
+@app.post("/api/capabilities/{capability_id}/configurations")
+def create_configuration(capability_id: str, payload: CapabilityUpdate):
+    if payload.purpose_tags and any(tag not in CAPABILITY_PURPOSES for tag in payload.purpose_tags):
+        raise HTTPException(status_code=422, detail="用途分类无效")
+    try:
+        return save_configuration(capability_id, payload.model_dump(exclude_unset=True))
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
 
 
 @app.patch("/api/capabilities/{capability_id}")
@@ -1955,6 +2080,17 @@ def save_storage_asset_annotation(asset_id: str, payload: AnnotationSaveRequest)
 @app.get("/api/storage", response_model=StorageConfig)
 def get_storage() -> StorageConfig:
     return repository.get_storage()
+
+
+@app.post("/api/capabilities/{capability_id}/redis-images/import")
+def import_redis_images(capability_id: str, query: redis_images.ImportQuery):
+    storage = repository.get_storage()
+    if storage.type != "local" or not storage.endpoint.strip():
+        raise HTTPException(409, "请先配置本地标准数据目录")
+    try:
+        return redis_images.import_images(capability_id, query, Path(storage.endpoint))
+    finally:
+        _invalidate_managed_storage_cache()
 
 
 def _managed_storage_assets(force: bool = False):
