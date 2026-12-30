@@ -43,33 +43,24 @@ def test_script_cli_guide_is_static_and_available_to_chat(tmp_path, monkeypatch)
     assert client.post("/api/capabilities/cli/suggest", json={"workdir": str(tmp_path), "entry": "../outside.py"}).status_code == 422
 
 
-def test_toolkit_services_are_reused_on_reload(tmp_path, monkeypatch):
+def test_builtin_services_are_reused_on_restart(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
-    from app import main, toolkit
+    from app import main
 
     monkeypatch.setattr(capability_service, "_data_path", tmp_path / "capabilities.json")
-    client = TestClient(main.app)
-    request = {"source_type": "local", "location": str(toolkit.ROOT)}
-    analysis = client.post("/api/capabilities/analyze", json=request).json()["analysis"]
-    assert {item["service_adapter"] for item in analysis["capabilities"]} == {"redis_images", "admin_monitor"}
-    payload = {**request, "project_summary": analysis["project_summary"], "capabilities": analysis["capabilities"]}
-    created = client.post("/api/capabilities/import", json=payload).json()["created"]
-    assert len(created) == 2 and all(item["type"] == "服务" for item in created)
-    assert not main._published_capability_refs()
-    monitor = next(item for item in created if item.get("monitor"))
-    config = {"kind": "usage", "name": "我的监控", "url": "http://localhost:8080/api/v1", "notes": "业务备注"}
-    result = client.post("/api/monitors", params={"monitor_id": monitor["id"], "version": monitor["monitor"]["version"]}, json=config)
-    assert result.status_code == 200
-    reloaded = client.post("/api/capabilities/import", json=payload).json()
-    assert reloaded["count"] == 0 and reloaded["reused_count"] == 2
-    assert {item["id"] for item in reloaded["reused"]} == {item["id"] for item in created}
-    assert client.get("/api/monitors").json()["items"][0]["name"] == config["name"]
-    assert len(main._published_capability_refs()) == 1
-    for entry in toolkit.SERVICE_ENTRIES.values():
-        location = str(toolkit.ROOT / "scripts" / entry)
-        result = client.post("/api/capabilities/analyze", json={**request, "location": location}).json()
-        assert len(result["analysis"]["capabilities"]) == 1
-        assert result["analysis"]["capabilities"][0]["type"] == "服务"
+    with TestClient(main.app) as client:
+        cards = client.get("/api/capabilities").json()
+        assert len(cards) == 3
+        assert not main._published_capability_refs()
+        monitor = next(item for item in cards if item.get("monitor"))
+        config = {"kind": "usage", "name": "我的监控", "url": "http://localhost:8080/api/v1", "notes": "业务备注"}
+        result = client.post("/api/monitors", params={"monitor_id": monitor["id"], "version": monitor["monitor"]["version"]}, json=config)
+        assert result.status_code == 200
+    with TestClient(main.app) as client:
+        reloaded = client.get("/api/capabilities").json()
+        assert {item["id"] for item in reloaded} == {item["id"] for item in cards}
+        assert client.get("/api/monitors").json()["items"][0]["name"] == config["name"]
+        assert len(main._published_capability_refs()) == 1
 
 
 def test_reuse_script_configuration_without_import(tmp_path, monkeypatch):

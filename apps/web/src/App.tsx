@@ -4,6 +4,7 @@ import { ChatReply } from "./ChatReply";
 import { ChatActivity } from "./ChatActivity";
 import { RunLog, RunChanges, RunSnapshot } from "./RunRecord";
 import { MonitorCenter, MonitorEditor, MonitorCondition, MonitorStatus, ObservationText, ReportSelector, useMonitors, type Monitor, type Observation, type MonitorTrigger, type MonitorCheck, type TriggerForm } from "./Monitors";
+import { WebhookEditor, type WebhookConfig } from "./Webhook";
 import { RedisImageEditor, type RedisImageConfig } from "./RedisImages";
 import {
   Activity,
@@ -607,6 +608,7 @@ export function App() {
     );
   const selected = data.images.find((x) => x.id === selectedId) ?? images[0];
   const dataCenterActive = !settingsOpen && view === "preprocess";
+  const workspaceActive = !settingsOpen && view === "overview";
   const openDataCenter = () => {
     setDataPage((current) => current ?? defaultDataPage);
     setView("preprocess");
@@ -649,21 +651,21 @@ export function App() {
         </footer>
       </aside>
       <main className="workspace" data-view={settingsOpen ? "settings" : view}>
+        <LocalWorkspace
+          key={activeProjectId}
+          {...projectSelection}
+          active={workspaceActive}
+          data={data}
+          focus={workspaceFocus?.projectId === activeProjectId ? workspaceFocus : undefined}
+          onSaveProject={saveProject}
+          onRemoveProject={(project) => {
+            setProjects((items) => items.filter((item) => item.id !== project.id));
+            setNotice(`已移除本地项目「${project.name}」`);
+          }}
+          openData={openDataCenter}
+          openCapabilities={() => { setView("models"); setSubPage(0); }}
+        />
         {settingsOpen ? <SystemSettings /> : <>
-        {view === "overview" &&
-          <LocalWorkspace
-            key={activeProjectId}
-            {...projectSelection}
-            data={data}
-            focus={workspaceFocus?.projectId === activeProjectId ? workspaceFocus : undefined}
-            onSaveProject={saveProject}
-            onRemoveProject={(project) => {
-              setProjects((items) => items.filter((item) => item.id !== project.id));
-              setNotice(`已移除本地项目「${project.name}」`);
-            }}
-            openData={openDataCenter}
-            openCapabilities={() => { setView("models"); setSubPage(0); }}
-          />}
         {view === "solutions" && <SolutionCenter key={activeProjectId} {...projectSelection} openProjectWorkspace={() => {
           setWorkspaceFocus(undefined);
           setView("overview");
@@ -705,6 +707,7 @@ export function App() {
 }
 
 function LocalWorkspace({
+  active,
   data,
   focus,
   projects,
@@ -716,6 +719,7 @@ function LocalWorkspace({
   openData,
   openCapabilities,
 }: ProjectSelection & {
+  active: boolean;
   data: Payload;
   focus?: WorkspaceFocus;
   onSaveProject: (project: ProjectInfo, select: boolean) => void;
@@ -826,12 +830,13 @@ function LocalWorkspace({
     setFullAuthorization(window.localStorage.getItem(`vispraxis:autonomy:${activeProjectId}`) === "full");
   }, [activeProjectId]);
   useEffect(() => {
-    if (!activeProjectId) return;
+    if (!activeProjectId || !active) return;
     const request = new AbortController();
-    loadExecutions(activeProjectId, true, focus?.executionId, request.signal).then((items) => {
+    loadExecutions(activeProjectId, true, focus?.executionId ?? selectedExecution, request.signal).then((items) => {
       if (request.signal.aborted || !focus) return;
       if (items.some((item) => item.id === focus.executionId)) {
         setSelectedExecution(focus.executionId);
+        setTaskPanel(focus.panel ?? "chat");
         setTaskMessage(focus.panel === "run" ? "" : "已打开方案关联的 Chat");
       } else {
         setTaskMessage("此任务不在当前项目中");
@@ -840,7 +845,7 @@ function LocalWorkspace({
       if (!request.signal.aborted) setTaskMessage(focus ? "方案任务读取失败" : "任务记录读取失败");
     });
     return () => request.abort();
-  }, [activeProjectId, focus?.revision]);
+  }, [activeProjectId, focus?.revision, active]);
   useEffect(() => {
     if (!executions.some((item) => ["queued", "starting", "running", "stopping"].includes(item.status))) return;
     const timer = window.setInterval(() => loadExecutions(activeProjectId, true).catch(() => undefined), 1800);
@@ -1665,8 +1670,9 @@ function LocalWorkspace({
   const pickerSelectedContexts = contextPicker?.startsWith("draft-") ? taskResources : selectedContexts;
   const pickerLoading = pickerIsCapability ? capabilityPickerSearch.loading : contextLoading;
   const visibleContextOptions: ContextOption[] = pickerIsCapability
-    ? (capabilityPickerSearch.result?.items || []).map(({ id, name, summary, type, invocation, runtime, entrypoints, source_location }) => ({
-        id, name, summary, type, invocation, runtime, entrypoints, source_location, kind: "capability",
+    ? (capabilityPickerSearch.result?.items || []).map(({ id, name, summary, type, invocation, runtime, entrypoints, source_location, monitor, redis_images, webhook }) => ({
+        id, name, summary, type, kind: "capability",
+        ...(!monitor && !redis_images && !webhook ? { invocation, runtime, entrypoints, source_location } : {}),
       }))
     : contextOptions.filter((option) => !contextSearch.trim() || `${option.name} ${option.summary} ${option.type || ""}`.toLowerCase().includes(contextSearch.trim().toLowerCase()));
   const optimizationModes = [
@@ -1736,7 +1742,7 @@ function LocalWorkspace({
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", stop);
   };
   return (
-    <div className="agent-workspace" style={{ "--left-pane": `${leftPaneWidth}px`, "--right-pane": `${rightPaneWidth}px` } as React.CSSProperties}>
+    <div className="agent-workspace" hidden={!active} style={{ "--left-pane": `${leftPaneWidth}px`, "--right-pane": `${rightPaneWidth}px` } as React.CSSProperties}>
       <aside className="agent-rail">
         <div className="agent-brand"><span><b>视抉 <em>工作台</em></b><small>VisPraxis Workspace</small></span></div>
         <header><span><FolderTree size={18} /></span><div><b>本地项目</b><small>导入、切换或移除项目</small></div><button title="添加本地项目" aria-label="添加本地项目" disabled={removingProject} onClick={() => { setProjectPicker(true); browseProjectDirectory(); }}><Plus size={15} /></button></header>
@@ -6060,12 +6066,15 @@ function CapabilityGallery() {
     refresh();
   }
   const capabilityCard = (item: StoredCapability) => <CapabilityCard key={item.id} item={item}
-    notes={item.redis_images?.notes || item.monitor?.notes || item.cli?.notes}
-    service={item.redis_images || item.monitor ? {
-      kind: item.redis_images ? "redis" : "monitor", connection: item.source_location, script: item.service_script,
+    notes={item.webhook?.notes || item.redis_images?.notes || item.monitor?.notes || item.cli?.notes}
+    service={item.redis_images || item.monitor || item.webhook ? {
+      kind: item.redis_images ? "redis" : item.webhook ? "webhook" : "monitor",
+      connection: item.webhook?.mode === "feishu" && item.webhook.configured ? "飞书机器人 · 地址已保存" : item.source_location,
+      readMode: item.redis_images?.configured ? (item.redis_images.by_question ? "按题型读取" : "固定 Key") : undefined,
     } : undefined}
-    location={item.redis_images ? item.storage_root + "\\大类\\question\\版本" : item.monitor ? undefined : item.source_location}
-    pending={!!item.redis_images && !item.redis_images.key_template || !!item.monitor && !item.source_location}
+    location={item.redis_images ? item.storage_root + "\\redis\\question\\年月日" : item.monitor || item.webhook ? undefined : item.source_location}
+    pending={!!item.redis_images && !item.redis_images.configured || !!item.monitor && !item.source_location ||
+      !!item.webhook && !(item.webhook.mode === "feishu" ? item.webhook.configured : item.webhook.has_key)}
     edit={() => { setAsNew(false); setEditing(item); }} remove={() => remove(item.id)}
     duplicate={() => { setAsNew(true); setEditing(item); }}
     filterPurpose={tag => { setPurpose(tag); setPage(0); }}>
@@ -6135,7 +6144,9 @@ function CapabilityGallery() {
         close={() => closeEditor()} saved={() => closeEditor(true)} />}
       {editing?.redis_images && <RedisImageEditor asNew={asNew} id={editing.id} name={editing.name} config={editing.redis_images}
         enabled={editing.status === "published"} close={() => closeEditor()} saved={() => closeEditor(true)} />}
-      {editing && !editing.monitor && !editing.redis_images && <CapabilityEditor item={editing} purposeOptions={result?.purposes.filter((item) => item.label !== "未归类") || []}
+      {editing?.webhook && <WebhookEditor asNew={asNew} id={editing.id} name={editing.name} config={editing.webhook}
+        url={editing.source_location} enabled={editing.status === "published"} close={() => closeEditor()} saved={() => closeEditor(true)} />}
+      {editing && !editing.monitor && !editing.redis_images && !editing.webhook && <CapabilityEditor item={editing} purposeOptions={result?.purposes.filter((item) => item.label !== "未归类") || []}
         asNew={asNew} close={() => closeEditor()} saved={() => closeEditor(true)} />}
     </div>
   );
@@ -6267,10 +6278,10 @@ type CapabilityCandidate = {
   evidence?: string[];
 };
 type StoredCapability = CapabilityCandidate & {
-  monitor?: Pick<Monitor, "field" | "token_env" | "version" | "kind" | "has_key" | "notes">;
+  monitor?: Pick<Monitor, "field" | "token_env" | "version" | "kind" | "has_key" | "notes" | "route_paths">;
   redis_images?: RedisImageConfig;
   storage_root?: string;
-  service_script?: string;
+  webhook?: WebhookConfig;
   source_id?: string;
   configuration_count?: number;
   id: string;
@@ -6353,7 +6364,6 @@ function CapabilityImport({
   const [error, setError] = useState("");
   const [result, setResult] = useState<null | { analysis_mode: string; inventory: { name: string; file_count: number; extensions: Record<string, number>; entry_candidates: string[] }; analysis: { project_name: string; project_summary: string; project_kind: string; capabilities: CapabilityCandidate[] } }>(null);
   const [imported, setImported] = useState(false);
-  const serviceImport = result?.analysis_mode === "服务入口识别";
   const [directoryOpen, setDirectoryOpen] = useState(false);
   const [directoryPath, setDirectoryPath] = useState("");
   const [directoryParent, setDirectoryParent] = useState<string | null>(null);
@@ -6456,7 +6466,7 @@ function CapabilityImport({
               </select>
             </label>
           </div>}
-          {!manifest && <div className="auto-category-note"><WandSparkles size={14} /><span><b>入口优先分析</b><small>{source === "local" ? "本地 toolkit 自动识别服务入口。扫描普通脚本时选择「脚本」。" : "启动文件、CLI 和公开服务入口优先；测试、示例与普通文档只作为证据"}</small></span></div>}
+          {!manifest && <div className="auto-category-note"><WandSparkles size={14} /><span><b>入口优先分析</b><small>{source === "local" ? "Redis、admin 监控和 Webhook 可直接在能力资产中配置。" : "启动文件、CLI 和公开服务入口优先；测试、示例与普通文档只作为证据"}</small></span></div>}
           {!manifest && !result && <div className="parse-hint">
             <Workflow size={15} />
             <span>
@@ -6477,7 +6487,7 @@ function CapabilityImport({
           <button className="btn" onClick={close}>
             取消
           </button>
-          {!result ? <button className="btn primary" disabled={!location.trim() || busy} onClick={analyzeSource}>{busy ? "分析中..." : !manifest && aiSettings.configured && source !== "local" ? "AI 分析来源" : "扫描来源"}</button> : <button className="btn primary" disabled={!result.analysis.capabilities.length || busy || imported} onClick={confirmImport}>{busy ? "保存中..." : serviceImport ? "加载服务卡" : "保存到预备清单"}</button>}
+          {!result ? <button className="btn primary" disabled={!location.trim() || busy} onClick={analyzeSource}>{busy ? "分析中..." : !manifest && aiSettings.configured && source !== "local" ? "AI 分析来源" : "扫描来源"}</button> : <button className="btn primary" disabled={!result.analysis.capabilities.length || busy || imported} onClick={confirmImport}>{busy ? "保存中..." : "保存到预备清单"}</button>}
         </footer>
         {directoryOpen && <div className="cap-directory-browser"><header><span><small>本地目录</small><b>{directoryPath || "此电脑"}</b></span><button onClick={() => setDirectoryOpen(false)}><X size={14} /></button></header><nav><button className="btn" disabled={!directoryParent} onClick={() => directoryParent && browseCapabilityDirectory(directoryParent)}><ChevronLeft size={13} />上一级</button><button className="btn" onClick={() => browseCapabilityDirectory()}><HardDrive size={13} />磁盘</button></nav><div>{!directoryPath ? directoryRoots.map((root) => <button onClick={() => browseCapabilityDirectory(root)} key={root}><HardDrive size={14} /><span>{root}</span><ChevronRight size={13} /></button>) : directoryEntries.length ? directoryEntries.map((entry) => <button onClick={() => browseCapabilityDirectory(entry.path)} key={entry.path}><Folder size={14} /><span>{entry.name}</span><ChevronRight size={13} /></button>) : <p>当前目录没有子目录</p>}</div><footer><code>{directoryPath || "请选择目录"}</code><button className="btn primary" disabled={!directoryPath} onClick={() => { setLocation(directoryPath); setDirectoryOpen(false); }}>选择此目录</button></footer></div>}
       </section>

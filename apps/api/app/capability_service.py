@@ -17,7 +17,7 @@ from collections import Counter
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from . import script_cli, toolkit
+from . import script_cli
 
 
 class AiSettingsUpdate(BaseModel):
@@ -83,7 +83,7 @@ CAPABILITY_TAXONOMY = {
     "算法": ["检测", "分类", "聚类", "分割", "匹配", "跟踪", "检索", "评估", "去重", "特征工程", "几何计算"],
     "脚本": ["文件整理", "批量改名", "格式转换", "数据清洗", "图像处理", "标注处理", "数据采集", "下载同步", "导入导出", "训练辅助", "评估统计", "部署运维", "自动化编排", "调试诊断"],
     "工具": ["标注工具", "数据管理", "可视化", "开发调试", "训练工具", "推理工具", "运维工具", "MCP", "Skill"],
-    "服务": ["推理服务", "LLM 服务", "存储服务", "数据服务", "标注服务", "检索服务", "调度服务", "监控服务"],
+    "服务": ["推理服务", "LLM 服务", "存储服务", "数据服务", "标注服务", "检索服务", "调度服务", "监控服务", "Webhook"],
 }
 
 CAPABILITY_PURPOSES = {
@@ -816,25 +816,6 @@ def analyze_capability_source(payload: CapabilityAnalyzeRequest) -> dict[str, An
     if payload.source_type in ("skill", "mcp"):
         return _local_tool_manifest(payload.location, payload.source_type)
     if payload.source_type == "local":
-        services = toolkit.service_entries(payload.location)
-        if services and payload.preferred_type in ("auto", "服务"):
-            descriptions = {
-                "redis_images": ("Redis 图像读取", "LRANGE", "按 question 获取最新图像并按需保存至标准目录"),
-                "admin_monitor": ("admin 通过率监控服务", "GET", "查看服务健康、任务列表和调用量报表"),
-            }
-            candidates = []
-            for kind, entry in services.items():
-                name, invocation, summary = descriptions[kind]
-                candidates.append({"name": name, "type": "服务", "summary": summary, "invocation": invocation,
-                                   "entrypoints": [entry], "confidence": 1, "service_adapter": kind})
-            return {
-                "analysis_mode": "服务入口识别", "ai": get_ai_settings(),
-                "inventory": {"name": toolkit.ROOT.name, "file_count": len(candidates),
-                              "entry_candidates": list(services.values()), "extensions": {".py": len(candidates)}},
-                "analysis": {"project_name": toolkit.ROOT.name, "project_kind": "服务集合",
-                             "project_summary": "复用已配置的服务，缺失时创建待配置卡片。",
-                             "capabilities": candidates},
-            }
         path = Path(payload.location).expanduser()
         if path.suffix.lower() == ".py" and path.is_file():
             inventory = {"name": path.stem, "root": str(path.resolve().parent), "file_count": 1,
@@ -876,11 +857,11 @@ def import_capabilities(payload: CapabilityImportRequest) -> dict[str, Any]:
     reused = []
     source_location = _github_repository(payload.location)[2] if payload.source_type == "github" else payload.location
     for capability in payload.capabilities:
-        capability = {key: value for key, value in capability.items() if key not in ("monitor", "redis_images", "id", "status", "source_id", "service_adapter")}
+        capability = {key: value for key, value in capability.items() if key not in ("monitor", "redis_images", "webhook", "id", "status", "source_id", "service_adapter")}
         if capability.get("cli"):
             capability["cli"] = script_cli.CliGuide.model_validate(capability["cli"]).model_dump()
         existing = next((item for item in records if not item.get("source_id") and item.get("source_location") == source_location and item.get("name") == capability.get("name")), None)
-        if existing and (existing.get("monitor") or existing.get("redis_images")):
+        if existing and is_service_card(existing):
             continue
         if existing:
             if existing.get("status") != "published":
@@ -906,12 +887,23 @@ def import_capabilities(payload: CapabilityImportRequest) -> dict[str, Any]:
     return {"created": created, "reused": reused, "count": len(created), "reused_count": len(reused)}
 
 
+REDIS_IMAGE_INFO = {
+    "summary": "读取最新图像，默认 10 组，可保存到标准目录。",
+    "runtime": "Redis List / Hash",
+    "invocation": "LRANGE / HSCAN",
+}
+
+
 def list_capabilities() -> list[dict[str, Any]]:
     data = _read_store()
     records = data.get("capabilities", [])
     changed = False
     legacy_statuses = {"待适配": "draft", "适配中": "draft", "可用": "published", "已发布": "published", "停用": "disabled"}
     for record in records:
+        if record.get("redis_images") and (record.get("runtime") == "Redis List" or
+                                           record.get("summary") == "按 question 读取最新 10 张图像，可保存到标准目录。"):
+            record.update(REDIS_IMAGE_INFO)
+            changed = True
         if record.get("status") in legacy_statuses:
             record["status"] = legacy_statuses[record["status"]]
             changed = True
@@ -920,7 +912,41 @@ def list_capabilities() -> list[dict[str, Any]]:
     return records
 
 
+def public_card(item: dict) -> dict:
+    """The editor can replace a Redis route but never reads the saved prefix back."""
+    if not item.get("redis_images"):
+        return item
+    config = item["redis_images"]
+    template = config["key_template"]
+    return {**item, "summary": REDIS_IMAGE_INFO["summary"], "redis_images": {
+        **config, "key_template": "", "configured": bool(template), "by_question": "{question}" in template,
+    }}
+
+
+def service_notes(item: dict) -> str:
+    """Keep the operator's business rules while hiding service connection details."""
+    config = item.get("monitor") or item.get("redis_images") or item.get("webhook") or {}
+    notes = config.get("notes", "")
+    address = item.get("source_location", "").rstrip("/")
+    if address:
+        notes = notes.replace(address, "[服务地址]")
+    prefix = config.get("key_template", "").removesuffix("{question}")
+    if prefix:
+        notes = notes.replace(prefix, "[Key 前缀]")
+    return re.sub(r'(?i)(X-API-Key\s*:\s*|Bearer\s+)[^\s"\x27]+', r'\1[已隐藏]', notes)
+
+
+def is_service_card(item: dict) -> bool:
+    return any(item.get(field) for field in ("monitor", "redis_images", "webhook"))
+
+
 def is_available(item: dict) -> bool:
+    if item.get("webhook"):
+        config = item["webhook"]
+        if config.get("mode") == "feishu":
+            return item.get("status") == "published" and config["configured"]
+        if not (item.get("source_location") and config["has_key"]):
+            return False
     return item.get("status") == "published" and (
         not item.get("redis_images") or bool(item["redis_images"]["key_template"])
     ) and (not item.get("monitor") or bool(item.get("source_location")))
@@ -938,7 +964,7 @@ def list_tool_set() -> list[dict[str, Any]]:
     if valid_ids != capability_ids:
         data["tool_set"] = valid_ids
         _write_store(data)
-    return [records[capability_id] for capability_id in valid_ids]
+    return [public_card(records[capability_id]) for capability_id in valid_ids]
 
 
 def add_tool_set_capabilities(capability_ids: list[str]) -> dict[str, Any]:
@@ -988,7 +1014,7 @@ def save_configuration(capability_id: str, changes: dict[str, Any]) -> dict:
         data = _read_store()
         records = data.get("capabilities", [])
         original = next((item for item in records if item["id"] == capability_id and item["status"] in ("published", "disabled")), None)
-        if not original or original.get("monitor") or original.get("redis_images"):
+        if not original or is_service_card(original):
             raise ValueError("请从有效的能力卡另存配置")
         record = new_configuration(records, original, changes.pop("name", None))
         changes.pop("status", None)
@@ -1007,6 +1033,9 @@ def update_capability(capability_id: str, changes: dict[str, Any]) -> dict[str, 
         if record.get("status") == "deleted":
             data.get("monitor_keys", {}).pop(capability_id, None)
             data.get("redis_credentials", {}).pop(capability_id, None)
+            if record.get("webhook"):
+                data.get("webhook_urls", {}).pop(capability_id, None)
+                record["webhook"].update(has_key=False, configured=False, version=uuid4().hex)
             if record.get("redis_images"):
                 record["redis_images"].update(has_credentials=False, version=uuid4().hex)
             data["tool_set"] = [item for item in data.get("tool_set", []) if item != capability_id]
@@ -1029,11 +1058,14 @@ def update_capability_status_batch(capability_ids: list[str], next_status: str) 
             for capability_id in removed_ids:
                 data.get("monitor_keys", {}).pop(capability_id, None)
                 data.get("redis_credentials", {}).pop(capability_id, None)
+                if records[capability_id].get("webhook"):
+                    data.get("webhook_urls", {}).pop(capability_id, None)
+                    records[capability_id]["webhook"].update(has_key=False, configured=False, version=uuid4().hex)
                 if records[capability_id].get("redis_images"):
                     records[capability_id]["redis_images"].update(has_credentials=False, version=uuid4().hex)
             data["tool_set"] = [item for item in data.get("tool_set", []) if item not in removed_ids]
         _write_store(data)
-        return {"updated_count": len(requested), "items": [records[capability_id] for capability_id in requested]}
+        return {"updated_count": len(requested), "items": [public_card(records[capability_id]) for capability_id in requested]}
 
 
 def delete_capability(capability_id: str) -> bool:

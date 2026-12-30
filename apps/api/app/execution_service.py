@@ -20,6 +20,7 @@ from . import codex_chat
 from .strategy_partition import PartitionOrigin, evidence_checker, scan_python_registrations, strategy_key
 from .monitor_service import MonitorTrigger, get_monitor, read_monitor
 from .capability_service import deepseek_cli_key
+from . import agent_cards
 
 
 def _now() -> str:
@@ -1122,7 +1123,7 @@ class ExecutionStore:
 
     def begin_chat(self, execution_id: str, executor: str, message: str, branch: str | None,
                    keep: int | None, participants: list[str] | None = None,
-                   settings: dict | None = None) -> tuple[str | None, dict, bool]:
+                   settings: dict | None = None) -> tuple[str | None, dict, bool, str]:
         with self._lock:
             if execution_id in self._chat_running:
                 raise ValueError("当前任务已有一轮对话在执行")
@@ -1135,6 +1136,7 @@ class ExecutionStore:
             handoff = {member: self._chat_handoff(turns, member, member not in active)
                        for member in participants or [executor]}
             has_history = bool(turns)
+            previous = turns[-1].get("input", "") if turns else ""
             turn = {"input": message, "reply": "", "executor": executor, "delivery": "pending",
                     "started_at": _now(), "member_settings": settings or {}}
             if participants:
@@ -1142,7 +1144,7 @@ class ExecutionStore:
             turns.append(turn)
             self._write_chat_state(execution_id, {"branchId": branch, "turns": turns})
             self._chat_running.add(execution_id)
-            return branch, handoff, has_history
+            return branch, handoff, has_history, previous
 
     def record_meeting_event(self, execution_id: str, event: dict) -> None:
         with self._lock:
@@ -1213,6 +1215,10 @@ class ExecutionStore:
 
         context = record.get("context")
         if isinstance(context, dict) and context:
+            if isinstance(context.get("resources"), list):
+                context = {**context, "resources": agent_cards.task_resources(context["resources"])}
+                if any(isinstance(item, dict) and item.get("kind") == "capability" for item in context["resources"]):
+                    prompt = agent_cards.CARD_GUIDANCE + "\n\n" + prompt
             prompt = (
                 "以下是 VisPraxis 为本次任务生成的只读资源上下文快照。"
                 "它只用于定位资源，不代表必须读取全部内容。\n"

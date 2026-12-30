@@ -143,15 +143,19 @@ App 或服务异常退出后，仍处于启动、运行或停止状态的任务�
 
 保存前检查解释器、依赖、输入输出和参数占位符，补充执行影响、验收条件和业务备注。子命令及其他语言需手动填写。Chat 点名已发布的脚本或选为任务资源时，平台会附上调用说明。
 
-### 接入 Redis 图像读取和监控服务
+### 平台内置服务
 
-将 `vispraxis-toolkit` 与 `VisPraxis` 放在同一父目录，或在启动后端前将 `VISPRAXIS_TOOLKIT_ROOT` 指向 toolkit 仓库根目录。后端直接调用 `scripts/datasets/redis_images.py` 和 `scripts/automation/admin_monitor.py`，更新脚本后重启后端。迁移时一并保留数据中心的存储目录及能力配置，Windows 账户变化后重新填写凭据。在「能力中心 → 接入与生成 → 本地目录」选择 toolkit 根目录，使用「自动识别」或「服务」，点击「加载服务卡」。已有卡保留 ID 和配置，缺失时创建待配置卡。选择「脚本」可单独扫描普通脚本。
+启动后端后，在「能力中心 → 能力资产 → 服务」中可直接配置 Redis 图像读取、admin 通过率监控和 Webhook。现有卡片保留原 ID 和配置，缺失时创建待配置卡。迁移时保留能力配置和标准数据目录，Windows 账户变化后重新填写凭据。
 
-在能力资产里填写以冒号结尾的 Key 前缀，例如 `xx:example_images:`。平台拼接 question，按队列顺序读取最新 10 张。试读仅预览，保存会重新读取并按图像内容去重，写入数据中心当前标准根目录下的 `大类/question/版本`，默认大类为 `redis`，版本为 `latest`。
+Webhook 每张卡绑定一个完整 URL。通用服务通过 GET 和 X-API-Key 读取 JSON。消息网关使用 POST 和 X-API-Key 发送标题与文本。飞书自定义机器人地址自动切换为 POST 发送，开启签名校验时填写签名密钥。直接调用机器人时，填写正文即可发纯文本，附加标题会发 Markdown 消息卡片。Agent 通过本地入口调用。其他路由可另存为独立配置。
+
+Redis 选择「按题型读取」时填写 Key 前缀，例如 `xx:example_images:`。平台拼接 question，每次默认读取最新 10 组。每条记录算一组，支持单图和图像数组。List 按队首或队尾取样，Hash 按 `updateTime` 或 `time` 降序取样。
+
+手动试读仅预览。Agent 读图或点击「保存本批到标准目录」时，平台读取一次，按组去重，写入 `redis/question/YYYYMMDD`。每张卡按 question 跨日期保留最新组，默认上限为 10 组。超过上限时整组淘汰最早的数据。字段说明可写入使用备注，另存配置时可独立编辑。
 
 ### 监控服务
 
-在「监控服务 → 接入监控服务」选择类型。单项数值监控填写 JSON 地址、字段路径和可选的 Bearer 环境变量名，验证后发布。调用量监控填写以 `/api/v1` 结尾的地址和可选的 API Key，保存后选接口试读。Windows 使用当前用户的 DPAPI 保护 Key，平台负责鉴权。
+在「监控服务 → 接入监控服务」选择类型。单项数值监控填写 JSON 地址、字段路径和可选的 Bearer 环境变量名，验证后发布。调用量监控填写服务地址和可选的 API Key，在「接口路由设置」中调整各接口的相对路径，保存后选接口试读。Windows 使用当前用户的 DPAPI 保护 Key，平台负责鉴权。
 
 调用量监控支持健康检查、任务列表、小时报表、夜间报表和日报。报表时间留空查最近时段。卡片展示路由和调用方式，业务备注可说明时区、统计口径和异常判断。接口详见 [监控服务](docs/API.md#监控服务)。
 
@@ -175,7 +179,7 @@ App 或服务异常退出后，仍处于启动、运行或停止状态的任务�
 | 能力中心 | 可用 | GitHub/目录分析、审核、分类、另存配置和发布 |
 | 解决方案 | 可用 | 项目划分、子方案补全、任务生成和版本迭代 |
 | 监控与队列 | 可用 | 报表查询、数值触发、验收和转人工 |
-| 远程数据源 | 部分实现 | 数据中心支持远程源配置。能力中心可从 Redis List 读取并导入图像 |
+| 远程数据源 | 部分实现 | 数据中心支持远程源配置。能力中心可从 Redis List 和 Hash 读取并导入图像 |
 | 桌面外壳 | 开发可用 | Tauri 2 原生窗口已完成编译和运行验证；生产版仍需固化 Python API sidecar |
 | 问题与决策记录 | 可用 | 自动整理问题、证据、动作、验证和结论，并支持采用、拒绝与基准版本 |
 | 登录与云同步 | 不在当前范围 | 本地个人使用阶段不开发 |
@@ -241,11 +245,10 @@ VisPraxis/
 
 ### 安装与启动
 
-在同一父目录获取两个仓库。toolkit 提供 Redis 和监控脚本，完整后端测试也需要它。
+获取 VisPraxis 仓库并安装依赖。
 
 ```powershell
 git clone https://github.com/yl0911/VisPraxis.git
-git clone https://github.com/yl0911/vispraxis-toolkit.git
 cd VisPraxis
 npm install
 python -m pip install -r apps/api/requirements.txt
@@ -286,7 +289,6 @@ Pop-Location
 
 | 环境变量 | 作用 | 默认值 |
 | --- | --- | --- |
-| `VISPRAXIS_TOOLKIT_ROOT` | 服务脚本仓库路径 | 与 VisPraxis 同级的 `vispraxis-toolkit` |
 | `VISPRAXIS_DATA_FILE` | 数据中心 JSON 文件 | `apps/api/data/catalog.json` |
 | `VISPRAXIS_MONGODB_URI` | 设置后使用 MongoDB 仓储 | 未设置 |
 | `VISPRAXIS_MONGODB_DATABASE` | MongoDB 数据库名 | `vispraxis` |

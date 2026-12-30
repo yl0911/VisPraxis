@@ -6,6 +6,7 @@ export interface Monitor {
   id: string;
   notes?: string;
   agent_read?: string;
+  route_paths?: Record<string, string>;
   routes?: { query?: string; path: string; purpose: string; auth: string; parameters: string }[];
   kind?: "metric" | "usage";
   has_key?: boolean;
@@ -124,6 +125,7 @@ export function MonitorEditor({ item, close, saved, asNew = false }: {
   const [usage, setUsage] = useState(item?.kind === "usage");
   const [key, setKey] = useState("");
   const [reuse, setReuse] = useState(false);
+  const [paths, setPaths] = useState(item?.route_paths || {});
   const [config, setConfig] = useState({ name: asNew ? "" : item?.name || "", url: item?.url || "", field: item?.field || "", token_env: item?.token_env || "", notes: item?.notes || "" });
   const [sample, setSample] = useState<Observation>();
   const [busy, setBusy] = useState(false);
@@ -147,10 +149,16 @@ export function MonitorEditor({ item, close, saved, asNew = false }: {
     try {
       const response = await fetch(preview ? "/api/monitors/preview" : "/api/monitors" + query, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(usage ? { name: config.name, url: config.url, notes: config.notes, kind: "usage", api_key: key.trim() || undefined } : config),
+        body: JSON.stringify(usage ? {
+          name: config.name, url: config.url, notes: config.notes, kind: "usage", api_key: key.trim() || undefined,
+          route_paths: Object.fromEntries(Object.entries(paths).filter(([, path]) => path.trim())),
+        } : config),
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "请检查服务地址、字段路径和令牌变量名");
+      if (!response.ok) {
+        const detail = typeof data.detail === "string" ? data.detail : data.detail?.[0]?.msg;
+        throw new Error(detail?.replace(/^Value error, /, "") || "请检查服务地址、接口路径和令牌变量名");
+      }
       if (preview) setSample(data);
       else (saved || close)();
     } catch (reason) {
@@ -177,9 +185,9 @@ export function MonitorEditor({ item, close, saved, asNew = false }: {
     <div onChange={change}>
       <CapabilityFields key={String(usage)} disabled={busy} fields={[
         { ...nameField, value: config.name, wide: true },
-        { name: "url", label: usage ? "服务地址（以 /api/v1 结尾）" : "JSON 接口地址", value: config.url,
+        { name: "url", label: usage ? "服务地址（含公共路径）" : "JSON 接口地址", value: config.url,
           wide: true, required: true, placeholder: usage ? "http://127.0.0.1:8080/api/v1" : "http://127.0.0.1:8000/metrics",
-          hint: "HTTP 支持本机和内网 IP，其他地址使用 HTTPS。" },
+          hint: usage ? "可填写域名、端口及任意公共路径。各接口路径在下方单独设置。" : "HTTP 支持本机和内网 IP，其他地址使用 HTTPS。" },
         ...(usage ? [{
           name: "api_key", type: "password" as const, label: "API Key（X-API-Key）", wide: true,
           placeholder: !asNew && item?.has_key && item.url === config.url ? "已配置，留空保留原 Key" : "健康检查无需 Key",
@@ -194,6 +202,15 @@ export function MonitorEditor({ item, close, saved, asNew = false }: {
         { ...notesField, value: config.notes, placeholder: "说明业务范围、指标口径、时区或异常判断依据。" },
       ]} />
     </div>
+    {usage && <details className="monitor-routes">
+      <summary>接口路由设置</summary>
+      <small>可填写相对路径和固定参数，例如 report?task=hourly。留空恢复默认路径，报表时间由试读或 Chat 传入。</small>
+      <CapabilityFields disabled={busy} fields={Object.entries(queries).map(([query, label]) => ({
+        name: query, label, value: paths[query] || "", maxLength: 512,
+        placeholder: query.endsWith("_report") ? "reports/" + query : query,
+        onChange: value => { setPaths(previous => ({ ...previous, [query]: value })); setError(""); },
+      }))} />
+    </details>}
     {item && !asNew && !usage && <small>保存后将生成新版本，已绑定旧版本的任务需重新选择服务。</small>}
     {error && <p role="alert">{error}</p>}
     {sample && <div role="status"><ObservationText sample={sample} /></div>}

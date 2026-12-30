@@ -326,12 +326,13 @@ Content-Type: application/json
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/capabilities` | 获取所有能力及状态 |
+| `GET` | `/api/agent/capabilities` | 获取已发布的能力引用。服务卡只提供标识、使用备注、本地调用入口与参数 |
 | `GET` | `/api/capabilities/search` | 按状态、类型、用途、分组和关键词分页检索 |
 | `POST` | `/api/capabilities/cli/suggest` | 从本地 Python 入口提取命令模板与参数 |
 | `GET` | `/api/capabilities/{capability_id}/cli` | 获取已发布能力的调用说明和待补全项 |
 | `GET` | `/api/capabilities/taxonomy` | 获取能力类型与推荐分类词表 |
 | `POST` | `/api/capabilities/analyze` | 扫描来源并使用可选 LLM 分析能力 |
-| `POST` | `/api/capabilities/import` | 普通能力进入预备清单，toolkit 服务复用原卡或创建待配置卡 |
+| `POST` | `/api/capabilities/import` | 普通能力进入预备清单 |
 | `PATCH` | `/api/capabilities/status` | 原子批量更新能力状态 |
 | `GET` | `/api/tool-set` | 获取工具集中的能力引用与实时能力卡片 |
 | `POST` | `/api/tool-set` | 将已发布能力批量加入工具集 |
@@ -350,7 +351,7 @@ Content-Type: application/json
 
 ### 分析来源
 
-本地来源为当前 toolkit 根目录、`scripts` 目录或对应的服务入口时，`preferred_type` 取 `auto` 或 `服务` 可识别 Redis 与 admin 监控。将分析返回的候选项提交到导入接口即可加载服务卡。指定 `脚本` 时走普通脚本分析。
+Redis 图像读取、admin 监控和 Webhook 在后端启动时自动创建缺失的默认卡片，保留已有配置。通过 `GET /api/capabilities` 查看卡片 ID 和配置版本，未配置的服务不会出现在 Agent 目录。
 
 ```http
 POST /api/capabilities/analyze
@@ -424,12 +425,29 @@ Content-Type: application/json
 
 ## Redis 图像读取
 
-先通过 `POST /api/capabilities/redis-images` 创建或取得现有能力卡。通过 `PUT /api/capabilities/{id}/redis-images` 保存配置，提交当前 `version`、`host`、`key_template` 和可选的 `notes`、账号及连接参数。以冒号结尾的前缀自动追加 `{question}`。服务端保管凭据。
+Agent 通过卡片 ID 调用本地接口，平台负责连接、拼接 Key 和鉴权。读图仅传 `question` 和可选的 `number`。已保存的 Key 前缀不会在能力查询或配置响应中回显。同一连接下更新配置时，`key_template` 留空可沿用原值。备注会进入 Agent 上下文，请勿填写凭据或前缀。
 
-- `POST /api/capabilities/{id}/redis-images/read` 传入 `{"question":"example"}`，返回预览图像和跳过条数。
-- `POST /api/capabilities/{id}/redis-images/import` 使用相同的请求体，可选 `category` 和 `version`。返回标准目录、文件路径、新增和重复数量。根目录由数据中心决定。
+先通过 `POST /api/capabilities/redis-images` 创建或取得现有能力卡。通过 `PUT /api/capabilities/{id}/redis-images` 保存配置，提交当前 `version`、`host`、`read_mode`、`key_template` 和可选的 `notes`、账号及连接参数。选择 `question` 时填写前缀，服务端补齐末尾冒号和 `{question}`。选择 `fixed` 时填写完整 Key，调用参数 `question` 只用于存储目录。切换模式时须重新填写路由。旧客户端省略 `read_mode` 时沿用原有规则，末尾冒号表示按题型读取。
 
-两种调用均可传入 `number`，默认 10，范围 1 至 30。Redis 只执行列表范围读取。
+- `POST /api/capabilities/{id}/redis-images/read` 传入 `{"question":"example"}`，读取一次并保存本批，返回图像、分组和 `storage`。手动试读使用 `?preview=true`，只返回图像。
+- `POST /api/capabilities/{id}/redis-images/import` 使用相同的请求体，仅返回保存结果。两种方式均以能力卡的 `target_groups` 作为保留上限，默认 10 组。
+
+固定 Key 试读可省略 `question`，保存时须填写 `question` 作为目录名。按卡片和 question 跨日期累计，文件写入 `redis/question/YYYYMMDD`。超过上限时淘汰最早的整组。优先使用记录时间，缺少时间时使用首次保存时间。
+
+同一日期目录按原始图像字节的 MD5 去重，重复图像复用已有文件，组索引保留各组的图像顺序。单图用 `n_md5.ext`，双图按像素面积从大到小用 `n-0_md5.ext` 和 `n-1.ext`，多图沿原顺序用 `n-m_md5.ext`。扩展名按实际图像格式确定。返回的 `total_groups` 为当前保留组数，`created_groups` 为新增组数，`evicted_groups` 为淘汰组数，`created` 和 `reused_images` 分别为新写入和复用的图像数量。
+
+两种调用均可传入 `number`，默认 10 组，范围 1 至 30。每个 List 元素或 Hash 值为一组。List 按队列方向读取，Hash 按 `updateTime` 或 `time` 降序取样。默认识别 `questionImages`、`exampleImages`、`image` 和 `images`，保留数组顺序。Hash 超过 20 MB 时停止读取，避免返回排序不完整的结果。
+
+返回的 `groups` 通过 `offset` 和 `count` 指向 `images` 或 `files` 中的连续区间。每组的 `fields` 记录来源字段和图像数。`skipped` 是跳过的组数，`skipped_images` 是无法解码的图像数。
+
+## Webhook 服务
+
+- `PUT /api/capabilities/{id}/webhook` 提交 `version`、`name`、完整 `url` 和可选 `notes`。通用 GET 服务初次配置、修改地址或用 `?as_new=true` 另存时必须填写 `api_key`。地址不变时可省略密钥。密钥由当前 Windows 账户保护。
+- 飞书自定义机器人地址自动启用发送模式。地址加密保存，编辑时留空沿用。启用签名校验时在 `api_key` 中填写签名密钥，清除密钥时传 `clear_key: true`。
+- 消息网关使用 `mode: "gateway"` 和 `api_key`。调用同一 `/webhook/send` 入口时，平台发送 POST，使用 `X-API-Key`，将 `text` 和 `title` 转为 `{"kind":"text","title":"标题","content":"正文"}`。网关响应成功时返回 `gateway_http_status` 和脱敏的 `gateway_response`。有明确接收标志时 `sent=true`，其他回执为 `sent=null`，由 Agent 结合备注和用户反馈判断。缺少确认字段时不自动重试。
+- `POST /api/capabilities/{id}/webhook/send` 提交 `{"text":"测试消息"}` 发送纯文本，附加 `title` 时发送 Markdown 消息卡片。平台负责 POST 和签名，仅在飞书返回 `code=0` 时返回 `sent: true`。
+- `POST /api/capabilities/{id}/webhook/read` 无请求体和查询参数。平台向配置的地址发出 GET 请求，使用 `X-API-Key` 鉴权，返回 `{"data": ...}`。响应须为 JSON，最大 256 KiB，超时 30 秒。每张卡仅调用其配置的地址。
+- `GET /api/agent/capabilities` 返回可用卡片的名称、ID、备注和本地调用入口。备注可描述其他路由，但不会注册额外入口。
 
 ## 监控服务
 
@@ -442,7 +460,7 @@ Content-Type: application/json
 
 单项数值监控使用 `kind: "metric"`，填写 `name`、`url` 和点分隔的 `field`，例如 `metrics.accuracy`。可选 `token_env` 指定以 `VISPRAXIS_MONITOR_` 开头的 Bearer 环境变量名。保存时验证读数。两种监控都支持 `notes`。
 
-调用量监控使用 `kind: "usage"`。保存配置后单独试读。示例中的地址需替换为实际服务地址。
+调用量监控使用 `kind: "usage"`。服务地址可包含任意公共路径。可选的 `route_paths` 按查询名指定相对路径和固定参数，例如 `{"daily_report":"report?task=daily"}`。指定时段时平台追加 `&at=...`，没有固定参数时使用 `?at=...`。提交该对象时，省略的接口恢复默认路径。编辑时省略整个对象则保留原路由。保存配置后单独试读。
 
 ```http
 POST /api/monitors

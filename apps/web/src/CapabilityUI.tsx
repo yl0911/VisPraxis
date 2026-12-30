@@ -31,9 +31,9 @@ type CardInfo = {
 };
 
 type ServiceInfo = {
-  kind: "redis" | "monitor";
+  kind: "redis" | "monitor" | "webhook";
+  readMode?: string;
   connection: string;
-  script?: string;
 };
 
 export function CapabilityCard({ item, notes, location, pending, edit, duplicate, remove, select, selected, filterPurpose, children, actions, service }: {
@@ -54,13 +54,13 @@ export function CapabilityCard({ item, notes, location, pending, edit, duplicate
   const Icon = service?.kind === "redis" ? Database : service?.kind === "monitor" ? Activity : icons[item.type] || Workflow;
   const typeClass = capabilityTypeClass[item.type] || "other";
   const status = item.status !== "published" ? "已停用" : pending ? "待配置" : "已发布";
-  const serviceKind = service?.kind === "redis" ? "数据服务" : "监控服务";
+  const serviceKind = service?.kind === "redis" ? "数据服务" : service?.kind === "webhook" ? "Webhook" : "监控服务";
   return <article className={`capability-card type-${typeClass}${selected ? " selected" : ""}`} onClick={select}>
     <header>
       <i className={`cap-icon type-${typeClass}`}><Icon size={18} /></i>
       {service ? <div className="service-heading">
         <h3>{item.name}</h3>
-        <small>{serviceKind} · {item.runtime}</small>
+        <small>{serviceKind} · {item.runtime}{service.readMode && " · " + service.readMode}</small>
       </div> : <span className={`cap-type-badge type-${typeClass}`}>{item.type}</span>}
       {remove && <button title="删除能力" onClick={remove}><X size={13} /></button>}
       {select && <label title="选择工具" onClick={event => event.stopPropagation()}>
@@ -75,11 +75,12 @@ export function CapabilityCard({ item, notes, location, pending, edit, duplicate
         <div><dt>连接</dt><dd>{service.connection || "待填写服务地址"}</dd></div>
         {location && <div><dt>存储目录</dt><dd>{location}</dd></div>}
       </dl>
-      {(notes || service.script) && <details className="service-details">
+      <details className="service-details">
         <summary>调用说明{notes ? "与备注" : ""}</summary>
-        <code>{item.invocation} · {service.script}</code>
+        <code>{item.invocation || "GET"}</code>
+        {service.kind === "redis" && <small>每条记录为一组。{service.readMode === "固定 Key" ? "question 只用于存储目录。" : service.readMode ? "question 指定读取的题型。" : "请先选择读取模式。"}</small>}
         {notes && <small className="capability-runtime">{notes}</small>}
-      </details>}
+      </details>
     </> : <>
       {location && <small className="capability-runtime">{location}</small>}
       {notes && <small className="capability-runtime">{notes}</small>}
@@ -141,7 +142,7 @@ export type CapabilityField = {
 export const nameField = { name: "name", label: "能力名称", required: true, maxLength: 80 };
 export const notesField = {
   name: "notes", label: "使用备注（供 Agent 参考）", type: "textarea", wide: true, maxLength: 1000,
-  placeholder: "适用场景、调用条件和限制。凭据请填写在专用字段。",
+  placeholder: "说明适用场景和调用条件。请勿在备注中填写账密或 Key 前缀。",
 } as const;
 
 export function CapabilityFields({ fields, disabled }: { fields: CapabilityField[]; disabled?: boolean }) {

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 import json
 import math
 import os
@@ -13,14 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 
 from . import capability_service as catalog
 from . import local_credentials
-from . import toolkit
+from . import admin_monitor
+from .http_service import validate_url
 
 
 ReportQuery = Literal["health", "tasks", "hourly_report", "night_report", "daily_report"]
-
-
-def _admin_monitor():
-    return toolkit.load(toolkit.SERVICE_ENTRIES["admin_monitor"])
 
 
 class MonitorConfig(BaseModel):
@@ -28,6 +24,7 @@ class MonitorConfig(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     notes: str = Field(default="", max_length=1000)
     url: str = Field(min_length=1, max_length=1024)
+    route_paths: dict[str, str] | None = None
     kind: Literal["metric", "usage"] = "metric"
     field: str = Field(default="", max_length=180, pattern=r"^(?:[\w-]+(\.[\w-]+)*)?$")
     api_key: SecretStr | None = Field(default=None, max_length=512)
@@ -36,28 +33,17 @@ class MonitorConfig(BaseModel):
     @model_validator(mode="after")
     def validate_kind(self):
         if self.kind == "metric":
+            if self.route_paths:
+                raise ValueError("单项数值监控只需填写完整接口地址")
             if not self.field or self.api_key:
                 raise ValueError("数值监控需要指定字段路径，令牌请使用环境变量")
-        elif self.field or self.token_env or not self.url.rstrip("/").endswith("/api/v1"):
-            raise ValueError("调用量监控请填写以 /api/v1 结尾的服务地址")
+        elif self.field or self.token_env:
+            raise ValueError("调用量监控请使用 API Key")
+        elif self.route_paths is not None:
+            self.route_paths = admin_monitor.resolve_paths(self.route_paths)
         return self
 
-    @field_validator("url")
-    @classmethod
-    def validate_url(cls, value: str) -> str:
-        url = urlsplit(value)
-        if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.query or url.fragment:
-            raise ValueError("请使用 HTTP(S) 地址，凭据请通过环境变量配置")
-        if url.port is not None and not 1 <= url.port <= 65535:
-            raise ValueError("服务端口无效")
-        if url.scheme == "http" and url.hostname != "localhost":
-            try:
-                address = ipaddress.ip_address(url.hostname)
-            except ValueError:
-                raise ValueError("HTTP 仅支持本机或内网 IP，其他服务请使用 HTTPS") from None
-            if not (address.is_loopback or address.is_private) or address.is_link_local or address.is_unspecified:
-                raise ValueError("HTTP 仅支持本机或内网 IP")
-        return value
+    _validate_url = field_validator("url")(validate_url)
 
 
 class MonitorTrigger(BaseModel):
@@ -78,7 +64,7 @@ def probe(config: MonitorConfig) -> dict:
         if not token:
             raise ValueError("服务端未配置指定的令牌环境变量")
         headers["Authorization"] = f"Bearer {token}"
-    value = _admin_monitor().request_json(config.url, headers)
+    value = admin_monitor.request_json(config.url, headers)
     for key in config.field.split("."):
         if not isinstance(value, dict) or key not in value:
             raise ValueError(f"响应中缺少指标字段 {config.field}")
@@ -88,7 +74,7 @@ def probe(config: MonitorConfig) -> dict:
     return {"name": config.name, "field": config.field, "value": value, "observed_at": datetime.now(timezone.utc).isoformat()}
 
 
-def _protect_key(secret: SecretStr, url: str) -> str:
+def protect_key(secret: SecretStr, url: str) -> str:
     key = secret.get_secret_value().strip()
     if not key or not key.isascii() or not key.isprintable() or " " in key:
         raise ValueError("请填写有效的 API Key")
@@ -98,10 +84,10 @@ def _protect_key(secret: SecretStr, url: str) -> str:
         raise ValueError("无法使用 Windows 用户凭据保护 API Key") from None
 
 
-def _read_key(item: dict) -> str:
+def read_key(item: dict) -> str:
     encrypted = catalog._read_store().get("monitor_keys", {}).get(item["id"])
     if not encrypted:
-        raise ValueError("请先在能力中心编辑监控服务并填写 API Key")
+        raise ValueError("请先在能力中心编辑服务并填写 API Key")
     try:
         return local_credentials.unprotect(encrypted, item["url"])
     except Exception:
@@ -113,14 +99,13 @@ def describe(record: dict) -> dict:
     url = record["source_location"]
     read_url = f"http://127.0.0.1:4101/api/monitors/{record['id']}/read"
     if config.get("kind") == "usage":
-        admin_monitor = _admin_monitor()
         routes = [
             {
                 "query": query, "path": f"/{path}", "purpose": admin_monitor.PURPOSES[query],
                 "auth": "无需凭据" if query == "health" else "X-API-Key",
                 "parameters": admin_monitor.REPORT_TIME if query.endswith("_report") else "",
             }
-            for query, path in admin_monitor.ENDPOINTS.items()
+            for query, path in admin_monitor.resolve_paths(config.get("route_paths", {})).items()
         ]
     else:
         routes = [{
@@ -154,9 +139,9 @@ def ensure_admin_card() -> dict:
             "source_type": "service", "source_location": "", "status": "published",
             "summary": "查询服务健康、任务列表和小时、夜间、日报", "categories": ["监控服务"],
             "purpose_tags": ["自动化与运维"], "runtime": "HTTP JSON", "invocation": "GET",
-            "outputs": list(_admin_monitor().ENDPOINTS),
+            "outputs": list(admin_monitor.ENDPOINTS),
             "monitor": {"kind": "usage", "version": uuid4().hex, "field": "", "token_env": "",
-                        "has_key": False, "notes": ""},
+                        "has_key": False, "notes": "", "route_paths": admin_monitor.ENDPOINTS.copy()},
         }
         records.insert(0, item)
         catalog._write_store(data)
@@ -199,10 +184,14 @@ def save_monitor(config: MonitorConfig, monitor_id: str | None = None, version: 
             if existing and existing["source_location"] != config.url:
                 keys.pop(record["id"], None)
             if config.api_key:
-                keys[record["id"]] = _protect_key(config.api_key, config.url)
+                keys[record["id"]] = protect_key(config.api_key, config.url)
             record["summary"] = "查询服务健康、任务列表和小时、夜间、日报"
-            record["outputs"] = list(_admin_monitor().ENDPOINTS)
-            record["monitor"].update(kind="usage", has_key=record["id"] in keys)
+            record["outputs"] = list(admin_monitor.ENDPOINTS)
+            paths = config.route_paths
+            if paths is None:
+                paths = existing["monitor"].get("route_paths") if existing else None
+            record["monitor"].update(kind="usage", has_key=record["id"] in keys,
+                                     route_paths=paths or admin_monitor.ENDPOINTS.copy())
         else:
             keys.pop(record["id"], None)
         if target:
@@ -225,11 +214,12 @@ def get_monitor(monitor_id: str, version: str | None = None) -> dict:
 
 
 def _read_usage(item: dict, query: ReportQuery | None, at: str | None) -> dict:
-    admin_monitor = _admin_monitor()
     if query not in admin_monitor.ENDPOINTS:
         raise ValueError("请选择要查询的监控接口")
-    key = "" if query == "health" else _read_key(item)
-    return {"name": item["name"], **admin_monitor.run(item["url"], query, api_key=key, at=at)}
+    key = "" if query == "health" else read_key(item)
+    return {"name": item["name"], **admin_monitor.run(
+        item["url"], query, api_key=key, at=at, route_paths=item.get("route_paths")
+    )}
 
 
 def read_monitor(monitor_id: str, version: str | None = None, *, query: ReportQuery | None = None, at: str | None = None) -> dict:
@@ -243,7 +233,7 @@ def read_monitor(monitor_id: str, version: str | None = None, *, query: ReportQu
         sample = probe(config)
     get_monitor(monitor_id, item["version"])
     if item["notes"]:
-        sample["notes"] = item["notes"]
+        sample["notes"] = catalog.service_notes({"monitor": item, "source_location": item["url"]})
     if item.get("kind") == "usage":
-        sample["purpose"] = _admin_monitor().PURPOSES[query]
+        sample["purpose"] = admin_monitor.PURPOSES[query]
     return {**sample, "id": monitor_id, "version": item["version"]}

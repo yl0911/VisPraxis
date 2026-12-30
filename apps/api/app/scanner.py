@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from .models import DataAsset, ScanResult, XmlSummary
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 CONTENT_DIRECTORIES = {
     "image", "images", "img", "imgs", "icon", "icons", "bg", "background", "backgrounds",
     "xml", "annotation", "annotations", "label", "labels", "test", "train", "val", "valid", "validation",
@@ -59,6 +60,34 @@ def _parse_xml(path: Path, root: Path) -> XmlSummary | None:
         return None
 
 
+def _redis_groups(root: Path, assets: list[DataAsset]) -> list[DataAsset]:
+    """Use the queue index for group membership when images share a physical file."""
+    redis_root = root / "redis"
+    if not redis_root.is_dir():
+        return assets
+    by_path = {asset.relative_path: asset for asset in assets}
+    referenced = set()
+    groups = []
+    for index in sorted(redis_root.glob("*/.redis-*.json")):
+        try:
+            entries = json.loads(index.read_text(encoding="utf-8"))
+            for signature, entry in entries.items():
+                paths = [(index.parent / name).relative_to(root).as_posix() for name in entry["files"]]
+                if not paths or not all(path in by_path for path in paths):
+                    continue
+                primary = by_path[paths[0]]
+                group_key = f"{index.relative_to(root).as_posix()}:{signature}"
+                groups.append(primary.model_copy(update={
+                    "id": _asset_id(primary.source_id, group_key),
+                    "group_key": group_key, "role": "primary", "primary_relative_path": None,
+                    "companion_images": paths[1:],
+                }))
+                referenced.update(paths)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return [item for item in assets if item.relative_path not in referenced] + groups
+
+
 def scan_local_source(source_id: str, endpoint: str, include_assets: bool = True, association_rules: dict | None = None) -> ScanResult:
     started = time.perf_counter()
     root = Path(endpoint).expanduser().resolve()
@@ -100,9 +129,19 @@ def scan_local_source(source_id: str, endpoint: str, include_assets: bool = True
     primary_by_image: dict[Path, Path] = {}
     for group in sibling_groups.values():
         by_stem: dict[str, list[Path]] = defaultdict(list)
+        redis_primaries = {}
         for image in group:
             by_stem[image.stem].append(image)
+            if image.parent.parent.parent.name == "redis" and re.fullmatch(r"\d{8}", image.parent.name):
+                match = re.fullmatch(r"(\d+)-0_[0-9a-f]{32}", image.stem)
+                if match:
+                    redis_primaries[match[1]] = image
         for image in group:
+            if redis_primaries:
+                match = re.fullmatch(r"(\d+)-([1-9]\d*)(?:_[0-9a-f]{32})?", image.stem)
+                if match and match[1] in redis_primaries:
+                    primary_by_image[image] = redis_primaries[match[1]]
+                    continue
             primary_stem = None
             for marker in suffix_markers:
                 suffix_match = re.match(rf"^(.+){re.escape(marker)}[0-9]+$", image.stem, re.IGNORECASE)
@@ -129,6 +168,12 @@ def scan_local_source(source_id: str, endpoint: str, include_assets: bool = True
     companions_by_primary: dict[Path, list[Path]] = defaultdict(list)
     for companion, primary in primary_by_image.items():
         companions_by_primary[primary].append(companion)
+    for primary, companions in companions_by_primary.items():
+        if re.fullmatch(r"\d+-0_[0-9a-f]{32}", primary.stem):
+            def position(path: Path) -> int:
+                match = re.match(r"\d+-(\d+)", path.stem)
+                return int(match[1]) if match else 0
+            companions.sort(key=position)
     xml_by_scope_and_stem: dict[tuple[Path, str], list[Path]] = defaultdict(list)
     for xml_path in xml_paths:
         scope = xml_path.parent.parent if xml_path.parent.name.lower() in content_directories else xml_path.parent
@@ -164,6 +209,8 @@ def scan_local_source(source_id: str, endpoint: str, include_assets: bool = True
             )
         )
 
+    if source_id == "managed-storage":
+        assets = _redis_groups(root, assets)
     duration_ms = round((time.perf_counter() - started) * 1000)
     return ScanResult(
         source_id=source_id,
