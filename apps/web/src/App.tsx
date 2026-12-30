@@ -299,6 +299,8 @@ export interface ExecutionInfo {
   permission_mode: "read_only" | "workspace_write";
   project_id?: string | null;
   parent_execution_id?: string | null;
+  run_session_id?: string | null;
+  run_resumed?: boolean;
   decision_status?: "pending" | "accepted" | "rejected";
   decision_note?: string;
   decided_at?: string | null;
@@ -1827,13 +1829,16 @@ function LocalWorkspace({
                 <button className="btn" onClick={() => setTaskPanel("chat")}>继续对话</button>
                 {canEditTaskCard && <button className="btn" onClick={() => setTaskPanel("card")}>编辑任务卡</button>}
                 {runNeedsRetry && <button className="btn" onClick={() => retryExecution(currentExecution)}>生成重试草稿</button>}
-                {currentExecution.status === "completed" && <button className="btn" onClick={() => duplicateExecution(currentExecution)}>复用为新任务</button>}
+                {currentExecution.status === "completed" && <button className="btn" onClick={() => duplicateExecution(currentExecution)}>再次执行 · 新草稿</button>}
               </div>
             </header>
             <h3>{currentExecution.context?.optimization?.request || currentExecution.title}</h3>
             <div className="run-meta">
               <span>{executors.find((item) => item.id === currentExecution.executor_id)?.name || currentExecution.executor_id}</span>
               <span>{taskPermission}</span>
+              {currentExecution.run_session_id && <span title={currentExecution.run_session_id}>
+                {currentExecution.run_resumed ? "续接执行会话" : "新执行会话"} · {currentExecution.run_session_id.slice(-8)}
+              </span>}
               {currentExecution.started_at && <time dateTime={currentExecution.started_at}>开始于 {new Date(currentExecution.started_at).toLocaleString()}</time>}
               {runDuration != null && runDuration >= 0 && <span>耗时 {runDuration.toFixed(1)} 秒</span>}
               {runResult?.exit_code != null && <span>退出码 {runResult.exit_code}</span>}

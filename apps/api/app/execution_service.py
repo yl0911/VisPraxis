@@ -4,6 +4,7 @@ import json
 import math
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -25,6 +26,28 @@ from . import agent_cards
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _run_session_id(executor: str, line: str) -> str | None:
+    """Only accept session identifiers from CLI protocol events, never from agent text."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(event, dict):
+        return None
+    kind = event.get("type")
+    if executor == "codex" and kind == "thread.started":
+        identifier = event.get("thread_id")
+    elif executor == "claude" and kind in ("system", "result"):
+        identifier = event.get("session_id")
+    elif executor == "dsh" and kind in ("session", "final"):
+        identifier = event.get("sessionId")
+    else:
+        return None
+    if isinstance(identifier, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", identifier):
+        return identifier
+    return None
 
 
 CHAT_TIMEOUT_SECONDS = 1800
@@ -154,6 +177,19 @@ class ExecutionStore:
                 connection.execute("ALTER TABLE executions ADD COLUMN project_id TEXT")
             if "parent_execution_id" not in columns:
                 connection.execute("ALTER TABLE executions ADD COLUMN parent_execution_id TEXT")
+            if "run_session_id" not in columns:
+                connection.execute("ALTER TABLE executions ADD COLUMN run_session_id TEXT")
+                connection.execute("ALTER TABLE executions ADD COLUMN run_resumed INTEGER NOT NULL DEFAULT 0")
+                for row in connection.execute("SELECT id, executor_id, log_path FROM executions WHERE started_at IS NOT NULL"):
+                    try:
+                        with Path(row["log_path"]).open(encoding="utf-8", errors="replace") as log:
+                            for line in log:
+                                session = _run_session_id(row["executor_id"], line)
+                                if session:
+                                    connection.execute("UPDATE executions SET run_session_id = ? WHERE id = ?", (session, row["id"]))
+                                    break
+                    except OSError:
+                        continue
             if "decision_status" not in columns:
                 connection.execute("ALTER TABLE executions ADD COLUMN decision_status TEXT NOT NULL DEFAULT 'pending'")
             if "decision_note" not in columns:
@@ -928,6 +964,7 @@ class ExecutionStore:
     @staticmethod
     def _record(row: sqlite3.Row) -> dict[str, object]:
         item = dict(row)
+        item["run_resumed"] = bool(item.get("run_resumed"))
         raw_context = item.pop("context_json", "{}")
         try:
             item["context"] = json.loads(str(raw_context or "{}"))
@@ -1197,12 +1234,15 @@ class ExecutionStore:
         if task_dir.is_dir() and task_dir.parent.resolve() == self.log_root.resolve():
             shutil.rmtree(task_dir)
 
-    def _command(self, record: dict[str, object]) -> list[str]:
+    def _command(self, record: dict[str, object], run_session: str | None = None) -> list[str]:
         definition = EXECUTOR_BY_ID[str(record["executor_id"])]
         launcher = _executor_command(definition)
         if not launcher:
             raise ValueError(f"{definition.name} 当前不可用")
         prompt, workspace = str(record["prompt"]), str(record["workspace"])
+        if run_session:
+            prompt = ("继续此任务卡的执行会话。以本轮任务、权限、资源和验收条件为准。"
+                      "先核对当前状态，复用有效结论，避免重复已完成的操作。\n\n" + prompt)
         context = record.get("context")
         workflow = context.get("workflow") if isinstance(context, dict) and context.get("dispatch_snapshot") else None
         if isinstance(workflow, dict) and workflow.get("metric") is not None:
@@ -1232,16 +1272,23 @@ class ExecutionStore:
                 command.append("--approve-for-me")
             else:
                 command.extend(["--sandbox", "read-only"])
+            if run_session:
+                return [*command, "-C", workspace, "resume", run_session, prompt]
             return [*command, "-C", workspace, prompt]
         if definition.id == "claude":
             command = [*launcher, "--print", "--output-format", "stream-json", "--verbose",
                        "--permission-mode", "plan" if permission_mode == "read_only" else "acceptEdits"]
             if permission_mode == "read_only":
                 command.extend(["--tools", "Read,Glob,Grep", "--strict-mcp-config"])
+            if run_session:
+                command.extend(["--resume", run_session])
             return [*command, prompt]
         if definition.id == "dsh":
-            return [*launcher, "--profile", "headless", "--json", "--permission-mode", permission_mode.replace("_", "-"),
-                    "--approval-policy", "never", prompt]
+            command = [*launcher, "--profile", "headless", "--json", "--permission-mode", permission_mode.replace("_", "-"),
+                       "--approval-policy", "never"]
+            if run_session:
+                command.extend(["--session-id", run_session])
+            return [*command, prompt]
         raise ValueError(f"{definition.name} 尚未配置启动协议")
 
     def codex_models(self) -> list[dict]:
@@ -1763,6 +1810,38 @@ class ExecutionStore:
                     (_now(), str(error), execution_id),
                 )
 
+    def _claim_run(self, record: dict, expected_status: str) -> str | None:
+        # Resolve the latest session at dispatch time, including retries from older versions.
+        # The write transaction prevents two versions from using the same CLI session concurrently.
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            versions = connection.execute(
+                """WITH RECURSIVE parents(id, parent_execution_id) AS (
+                    SELECT id, parent_execution_id FROM executions WHERE id = ?
+                    UNION
+                    SELECT e.id, e.parent_execution_id FROM executions e JOIN parents p ON e.id = p.parent_execution_id
+                ), family(id) AS (
+                    SELECT id FROM parents WHERE parent_execution_id IS NULL
+                    UNION
+                    SELECT e.id FROM executions e JOIN family f ON e.parent_execution_id = f.id
+                )
+                SELECT status, run_session_id FROM executions JOIN family USING (id)
+                WHERE project_id IS ? AND workspace = ? AND executor_id = ?
+                ORDER BY started_at DESC, created_at DESC""",
+                (record["id"], record["project_id"], record["workspace"], record["executor_id"]),
+            ).fetchall()
+            if any(row["status"] in ("starting", "running", "stopping") for row in versions):
+                raise ValueError("同一任务卡的执行会话正在使用，请等待本轮结束")
+            session = next((row["run_session_id"] for row in versions if row["run_session_id"]), None)
+            claimed = connection.execute(
+                """UPDATE executions SET status = 'starting', started_at = ?, error = NULL, run_resumed = ?
+                   WHERE id = ? AND status = ? AND executor_id = ? AND permission_mode = ?""",
+                (_now(), bool(session), record["id"], expected_status, record["executor_id"], record["permission_mode"]),
+            )
+            if not claimed.rowcount:
+                raise ValueError("任务状态或配置已改变，请刷新后重试")
+        return session
+
     def start(self, execution_id: str, expected_status: str = "draft") -> dict[str, object]:
         record = self.get(execution_id)
         if record["status"] != expected_status:
@@ -1790,16 +1869,10 @@ class ExecutionStore:
         if not preflight["ready"]:
             failed = [str(item["label"]) for item in preflight["checks"] if not item["ok"]]
             raise ValueError(f"运行前检查未通过：{'、'.join(failed)}")
-        command = self._command(record)
-        self._write_workspace_snapshot(record, "before.json")
-        with self._connect() as connection:
-            claimed = connection.execute(
-                "UPDATE executions SET status = 'starting', started_at = ?, error = NULL WHERE id = ? AND status = ?",
-                (_now(), execution_id, expected_status),
-            )
-            if not claimed.rowcount:
-                raise ValueError("任务状态已改变，无法启动")
+        session = self._claim_run(record, expected_status)
         try:
+            command = self._command(record, session)
+            self._write_workspace_snapshot(record, "before.json")
             process = subprocess.Popen(
                 command, cwd=str(record["workspace"]), stdin=subprocess.DEVNULL, env=_executor_env(str(record["executor_id"])),
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -1812,21 +1885,34 @@ class ExecutionStore:
             self._processes[execution_id] = process
         with self._connect() as connection:
             connection.execute("UPDATE executions SET status = 'running' WHERE id = ?", (execution_id,))
-        threading.Thread(target=self._collect, args=(execution_id, process, Path(str(record["log_path"]))), daemon=True).start()
+        threading.Thread(target=self._collect, args=(execution_id, process, Path(str(record["log_path"])), session), daemon=True).start()
         return self.get(execution_id)
 
-    def _collect(self, execution_id: str, process: subprocess.Popen[str], log_path: Path) -> None:
+    def _collect(self, execution_id: str, process: subprocess.Popen[str], log_path: Path,
+                 expected_session: str | None = None) -> None:
         try:
+            executor = str(self.get(execution_id)["executor_id"])
+            session = None
             with log_path.open("a", encoding="utf-8") as stream:
                 if process.stdout:
                     for line in process.stdout:
                         stream.write(line)
                         stream.flush()
+                        if not session:
+                            session = _run_session_id(executor, line)
+                            if session and (not expected_session or expected_session == session):
+                                with self._connect() as connection:
+                                    connection.execute("UPDATE executions SET run_session_id = ? WHERE id = ?",
+                                                       (session, execution_id))
             exit_code = process.wait()
             current = self.get(execution_id)
             status = "cancelled" if current["status"] == "stopping" else ("completed" if exit_code == 0 else "failed")
+            error = None if exit_code == 0 else f"执行器退出码 {exit_code}"
+            if expected_session and session != expected_session and status != "cancelled":
+                status = "failed"
+                error = "执行器未确认原会话，已停止自动续接，请检查运行日志"
             metric_result = self._evaluate_metric(current) if status == "completed" else None
-            self._finish(execution_id, status, exit_code, None if exit_code == 0 else f"执行器退出码 {exit_code}", metric_result)
+            self._finish(execution_id, status, exit_code, error, metric_result)
             self._write_result(execution_id)
             context = current.get("context")
             authorization = context.get("authorization") if isinstance(context, dict) else None

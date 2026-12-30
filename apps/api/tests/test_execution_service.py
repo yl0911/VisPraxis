@@ -713,6 +713,74 @@ def test_file_reviews_are_persisted_for_task_changes(tmp_path):
         raise AssertionError("unrelated files should not be reviewed")
 
 
+def test_task_runs_resume_separately_from_chat_across_versions(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    db = tmp_path / "runtime.db"
+    logs = tmp_path / "runs"
+    store = execution_service.ExecutionStore(db, logs)
+    project = store.create_project(str(tmp_path))
+    task = store.create("首轮", "codex", project_id=project["id"], context={
+        "workflow": {"steps": ["核对"], "acceptance": "通过", "handoff": "失败"},
+    })
+    chat = logs / task["id"] / "chat-native-codex.json"
+    store._save_session(chat, task["workspace"], "chat-only", None)
+    commands = []
+    responses = iter([("run-one", 1), ("run-one", 0), ("run-one", 0), ("run-two", 0)])
+
+    def launch(command, **kwargs):
+        commands.append(command)
+        session, code = next(responses)
+        event = json.dumps({"type": "thread.started", "thread_id": session})
+        return SimpleNamespace(stdout=[event + "\n"], wait=lambda: code)
+
+    monkeypatch.setattr(execution_service.shutil, "which", lambda name: name)
+    monkeypatch.setattr(execution_service.subprocess, "Popen", launch)
+    monkeypatch.setattr(execution_service.threading, "Thread",
+                        lambda target, args, **kwargs: SimpleNamespace(start=lambda: target(*args)))
+    first = store.start(task["id"])
+    assert first["status"] == "failed" and first["run_session_id"] == "run-one"
+    assert "resume" not in commands[0] and "chat-only" not in commands[0]
+    store = execution_service.ExecutionStore(db, logs)
+    retry = store.retry(first["id"])
+    store.update_draft(retry["id"], "新要求", "codex", "read_only", retry["context"])
+    completed = store.start(retry["id"])
+    assert completed["status"] == "completed" and completed["run_resumed"]
+    assert commands[1][-3:-1] == ["resume", "run-one"] and "新要求" in commands[1][-1]
+    queued = store.duplicate(completed["id"])
+    store.enqueue(queued["id"])
+    store.dispatch_queued()
+    assert store.get(queued["id"])["run_session_id"] == "run-one"
+    assert commands[2][-3:-1] == ["resume", "run-one"]
+    other = store.create("独立任务", "codex", project_id=project["id"])
+    assert store.start(other["id"])["run_session_id"] == "run-two"
+    assert "resume" not in commands[3]
+    assert store.chat_state(task["id"])["sessions"][0]["id"] == "chat-only"
+    assert len({first["log_path"], completed["log_path"], queued["log_path"]}) == 3
+
+
+def test_task_session_is_scoped_to_cli_and_exclusive(tmp_path, monkeypatch):
+    import pytest
+
+    store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "runs")
+    monkeypatch.setattr(execution_service.shutil, "which", lambda name: name)
+    task = store.create("分析", "codex", str(tmp_path))
+    sibling = store.duplicate(task["id"])
+    assert store._claim_run(task, "draft") is None
+    with pytest.raises(ValueError, match="正在使用"):
+        store._claim_run(sibling, "draft")
+    for cli, flag, line in [
+        ("claude", "--resume", '{"type":"system","session_id":"cc-run"}'),
+        ("dsh", "--session-id", '{"type":"session","sessionId":"dsh-run"}'),
+    ]:
+        version = store.create("检查", cli, str(tmp_path), parent_execution_id=task["id"])
+        assert store._claim_run(version, "draft") is None
+        identifier = execution_service._run_session_id(cli, line)
+        assert identifier and store._command(version, identifier)[-3:-1] == [flag, identifier]
+        assert execution_service._run_session_id("codex", line) is None
+
+
 def test_execution_permissions_default_to_read_only(tmp_path, monkeypatch):
     store = execution_service.ExecutionStore(tmp_path / "runtime.db", tmp_path / "executions")
     monkeypatch.setattr(execution_service.shutil, "which", lambda command: f"C:/tools/{command}.exe")
